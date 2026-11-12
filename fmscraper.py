@@ -4,7 +4,6 @@ import json
 import asyncio
 import subprocess
 import time
-import re
 from datetime import datetime, timedelta
 
 def log(msg, stream=None, **kwargs):
@@ -16,7 +15,7 @@ def log(msg, stream=None, **kwargs):
     if isinstance(msg, str) and msg.startswith("\n"):
         prefix = "\n"
         msg = msg.lstrip("\n")
-    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    timestamp = datetime.now().strftime("%H:%M:%S")
     stream_tag = f"[{stream}] " if stream else ""
     print(f"{prefix}[{timestamp}] {stream_tag}{msg}", flush=True, **kwargs)
 
@@ -63,10 +62,10 @@ def get_current_hourly_dir(stream_name):
     hourly block in the format: stream/date_month_year/hourmin.
     """
     now = datetime.now()
-    date_str = now.strftime("%d%m%Y")
+    date_str = now.strftime("%d%m%y")
     hour_minute_str = now.strftime("%H%M")
 
-    hourly_dir = os.path.join(BASE_OUTPUT_DIR, stream_name, date_str, hour_minute_str)
+    hourly_dir = os.path.join(BASE_OUTPUT_DIR, date_str, stream_name, hour_minute_str)
     os.makedirs(hourly_dir, exist_ok=True)
     return hourly_dir
 
@@ -76,15 +75,6 @@ def get_seconds_until_next_hour():
     now = datetime.now()
     next_hour = (now + timedelta(hours=1)).replace(minute=0, second=0, microsecond=0)
     return (next_hour - now).total_seconds()
-
-
-def sanitize_filename_component(value):
-    """Ensures stream names are safe to use as filename components."""
-    if not value:
-        return "stream"
-    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", str(value).strip())
-    cleaned = re.sub(r"_+", "_", cleaned).strip("._")
-    return cleaned or "stream"
 
 
 async def capture_m3u8_for_stream(stream_name, page_url):
@@ -160,8 +150,7 @@ async def record_stream_worker(stream_config):
                 continue
 
             current_output_dir = get_current_hourly_dir(stream_name)
-            safe_stream_name = sanitize_filename_component(stream_name)
-            output_pattern = os.path.join(current_output_dir, f"{safe_stream_name}_%H%M_%d%m%Y.mp3")
+            output_pattern = os.path.join(current_output_dir, f"%H%M_%d%m%y.mp3")
 
             cmd = [
                 "ffmpeg",
