@@ -4,6 +4,7 @@ import json
 import asyncio
 import subprocess
 import time
+import re
 from datetime import datetime, timedelta
 
 def log(msg, stream=None, **kwargs):
@@ -75,6 +76,15 @@ def get_seconds_until_next_hour():
     now = datetime.now()
     next_hour = (now + timedelta(hours=1)).replace(minute=0, second=0, microsecond=0)
     return (next_hour - now).total_seconds()
+
+
+def sanitize_filename_component(value):
+    """Ensures stream names are safe to use as filename components."""
+    if not value:
+        return "stream"
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", str(value).strip())
+    cleaned = re.sub(r"_+", "_", cleaned).strip("._")
+    return cleaned or "stream"
 
 
 async def capture_m3u8_for_stream(stream_name, page_url):
@@ -150,10 +160,8 @@ async def record_stream_worker(stream_config):
                 continue
 
             current_output_dir = get_current_hourly_dir(stream_name)
-            
-            # Reverted to standard timestamp format (%Y%m%d_%H%M%S)
-            session_start = datetime.now().strftime("%Y%m%d_%H%M%S")
-            output_pattern = os.path.join(current_output_dir, f"{stream_name}_{session_start}_%Y-%m-%d_%H-%M-%S.mp3")
+            safe_stream_name = sanitize_filename_component(stream_name)
+            output_pattern = os.path.join(current_output_dir, f"{safe_stream_name}_%H%M_%d%m%Y.mp3")
 
             cmd = [
                 "ffmpeg",
