@@ -6,17 +6,30 @@ import subprocess
 import time
 from datetime import datetime, timedelta
 
+def log(msg, stream=None, **kwargs):
+    """
+    Centralized logging function: handles timestamping, optional stream tagging,
+    newline preservation, and output flushing.
+    """
+    prefix = ""
+    if isinstance(msg, str) and msg.startswith("\n"):
+        prefix = "\n"
+        msg = msg.lstrip("\n")
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    stream_tag = f"[{stream}] " if stream else ""
+    print(f"{prefix}[{timestamp}] {stream_tag}{msg}", flush=True, **kwargs)
+
 # Load configuration from config.json
 CONFIG_FILE = "config.json"
 if not os.path.exists(CONFIG_FILE):
-    print(f"[-] Error: Configuration file '{CONFIG_FILE}' not found. Exiting...")
+    log(f"[-] Error: Configuration file '{CONFIG_FILE}' not found. Exiting...")
     sys.exit(1)
 
 with open(CONFIG_FILE, "r", encoding="utf-8") as f:
     try:
         config = json.load(f)
     except json.JSONDecodeError as e:
-        print(f"[-] Error: Failed to parse '{CONFIG_FILE}': {e}. Exiting...")
+        log(f"[-] Error: Failed to parse '{CONFIG_FILE}': {e}. Exiting...")
         sys.exit(1)
 
 required_keys = [
@@ -30,7 +43,7 @@ required_keys = [
 ]
 missing_keys = [k for k in required_keys if k not in config]
 if missing_keys:
-    print(f"[-] Error: Missing required configuration keys in '{CONFIG_FILE}': {', '.join(missing_keys)}. Exiting...")
+    log(f"[-] Error: Missing required configuration keys in '{CONFIG_FILE}': {', '.join(missing_keys)}. Exiting...")
     sys.exit(1)
 
 CDP_URL = config["cdp_url"]
@@ -74,7 +87,7 @@ async def capture_m3u8_for_stream(stream_name, page_url):
         try:
             browser = await p.chromium.connect_over_cdp(CDP_URL)
         except Exception as e:
-            print(f"[{stream_name}] [-] Failed to connect via CDP: {e}")
+            log(f"[-] Failed to connect via CDP: {e}", stream=stream_name)
             return None
 
         context = await browser.new_context()
@@ -83,18 +96,18 @@ async def capture_m3u8_for_stream(stream_name, page_url):
         def handle_request(request):
             if ".m3u8" in request.url and request.url not in captured_m3u8:
                 captured_m3u8.append(request.url)
-                print(f"[{stream_name}] [+] Captured Fresh M3U8 Stream URL: {request.url}")
+                log(f"[+] Captured Fresh M3U8 Stream URL: {request.url}", stream=stream_name)
 
         page.on("request", handle_request)
 
         try:
-            print(f"[{stream_name}] Navigating to {page_url}...")
+            log(f"Navigating to {page_url}...", stream=stream_name)
             await page.goto(page_url, timeout=60000, wait_until="domcontentloaded")
 
             play_button = page.locator("#play_pause_button")
             await play_button.wait_for(state="visible", timeout=15000)
             await play_button.click()
-            print(f"[{stream_name}] Clicked #play_pause_button successfully!")
+            log("Clicked #play_pause_button successfully!", stream=stream_name)
 
             elapsed = 0
             while not captured_m3u8 and elapsed < CAPTURE_TIMEOUT:
@@ -102,7 +115,7 @@ async def capture_m3u8_for_stream(stream_name, page_url):
                 elapsed += 1
 
         except Exception as e:
-            print(f"[{stream_name}] [-] Error during interaction: {e}")
+            log(f"[-] Error during interaction: {e}", stream=stream_name)
         finally:
             await page.close()
             await context.close()
@@ -121,18 +134,18 @@ async def record_stream_worker(stream_config):
     page_url = stream_config.get("page_url")
 
     if not stream_name or not page_url:
-        print(f"[-] Error: Stream entry must contain both 'name' and 'page_url': {stream_config}")
+        log(f"[-] Error: Stream entry must contain both 'name' and 'page_url': {stream_config}")
         return
 
     session_count = 1
 
     try:
         while True:
-            print(f"\n[{stream_name}] --- [Session #{session_count}] Starting cycle at {datetime.now().strftime('%H:%M:%S')} ---")
+            log(f"\n--- [Session #{session_count}] Starting cycle ---", stream=stream_name)
             m3u8_url = await capture_m3u8_for_stream(stream_name, page_url)
 
             if not m3u8_url:
-                print(f"[{stream_name}] [-] Failed to capture URL. Retrying in 10s...")
+                log("[-] Failed to capture URL. Retrying in 10s...", stream=stream_name)
                 await asyncio.sleep(10)
                 continue
 
@@ -161,7 +174,7 @@ async def record_stream_worker(stream_config):
             ]
 
             seconds_to_next_hour = get_seconds_until_next_hour()
-            print(f"[{stream_name}] [FFmpeg] Recording. Will restart automatically at the top of the hour in {int(seconds_to_next_hour)} seconds...")
+            log(f"[FFmpeg] Recording. Will restart automatically at the top of the hour in {int(seconds_to_next_hour)} seconds...", stream=stream_name)
 
             process = subprocess.Popen(cmd)
             start_time = time.time()
@@ -169,11 +182,11 @@ async def record_stream_worker(stream_config):
             try:
                 while process.poll() is None:
                     if time.time() - start_time >= seconds_to_next_hour:
-                        print(f"[{stream_name}] [!] Hour boundary reached (Minutes = 00). Restarting session cleanly...")
+                        log("[!] Hour boundary reached (Minutes = 00). Restarting session cleanly...", stream=stream_name)
                         break
                     await asyncio.sleep(2)
             except asyncio.CancelledError:
-                print(f"[{stream_name}] [!] Stopping stream worker due to shutdown request...")
+                log("[!] Stopping stream worker due to shutdown request...", stream=stream_name)
                 raise
             finally:
                 if process.poll() is None:
@@ -187,15 +200,15 @@ async def record_stream_worker(stream_config):
             await asyncio.sleep(2)
 
     except asyncio.CancelledError:
-        print(f"[{stream_name}] Worker successfully shut down.")
+        log("Worker successfully shut down.", stream=stream_name)
 
 
 async def main():
     if not STREAMS:
-        print("[-] Error: No streams defined in config.json.")
+        log("[-] Error: No streams defined in config.json.")
         return
 
-    print(f"[+] Starting parallel recording for {len(STREAMS)} stream(s) aligned to hourly marks (00 minutes). Press Ctrl+C to stop all.")
+    log(f"[+] Starting parallel recording for {len(STREAMS)} stream(s) aligned to hourly marks (00 minutes). Press Ctrl+C to stop all.")
     
     worker_tasks = [asyncio.create_task(record_stream_worker(stream)) for stream in STREAMS]
 
@@ -208,11 +221,11 @@ async def main():
             if not task.done():
                 task.cancel()
         await asyncio.gather(*worker_tasks, return_exceptions=True)
-        print("\n[!] All streams and subprocesses have been stopped safely.")
+        log("\n[!] All streams and subprocesses have been stopped safely.")
 
 
 if __name__ == "__main__":
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
-        print("\n[!] Application interrupted by user (Ctrl+C / Ctrl+Z). Exiting...")
+        log("\n[!] Application interrupted by user (Ctrl+C / Ctrl+Z). Exiting...")
