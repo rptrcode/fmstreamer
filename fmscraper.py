@@ -60,12 +60,12 @@ from playwright.async_api import async_playwright
 def get_current_hourly_dir(stream_name):
     """
     Creates and returns a structured output directory per stream, date, and 
-    hourly block (e.g., downloaded_audio_chunks/air_misuru/2026-06-07/14-00-00/).
+    hourly block in the format: stream/date_month_year/hourmin.
     """
     now = datetime.now()
-    date_str = now.strftime("%Y-%m-%d")
-    hour_minute_str = now.strftime("%H-%M-00")
-    
+    date_str = now.strftime("%d%m%Y")
+    hour_minute_str = now.strftime("%H%M")
+
     hourly_dir = os.path.join(BASE_OUTPUT_DIR, stream_name, date_str, hour_minute_str)
     os.makedirs(hourly_dir, exist_ok=True)
     return hourly_dir
