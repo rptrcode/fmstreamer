@@ -63,7 +63,7 @@ def get_current_hourly_dir(stream_name):
     """
     now = datetime.now()
     date_str = now.strftime("%d%m%y")
-    hour_minute_str = now.strftime("%H%M")
+    hour_minute_str = now.strftime("%H00")
 
     hourly_dir = os.path.join(BASE_OUTPUT_DIR, date_str, stream_name, hour_minute_str)
     os.makedirs(hourly_dir, exist_ok=True)
@@ -138,6 +138,7 @@ async def record_stream_worker(stream_config):
         return
 
     session_count = 1
+    capture_retries = 0
 
     try:
         while True:
@@ -145,10 +146,19 @@ async def record_stream_worker(stream_config):
             m3u8_url = await capture_m3u8_for_stream(stream_name, page_url)
 
             if not m3u8_url:
-                log("[-] Failed to capture URL. Retrying in 10s...", stream=stream_name)
-                await asyncio.sleep(10)
+                if capture_retries >= 5:
+                    retry_at = (datetime.now() + timedelta(hours=1)).replace(minute=0, second=0, microsecond=0)
+                    seconds_until_retry = (retry_at - datetime.now()).total_seconds()
+                    retry_folder = retry_at.strftime("%H00")
+                    log(f"[-] URL capture failed after 5 retries. Retrying at {retry_folder} in {int(seconds_until_retry)} seconds...", stream=stream_name)
+                    await asyncio.sleep(seconds_until_retry)
+                else:
+                    capture_retries += 1
+                    log(f"[-] Failed to capture URL. Retry {capture_retries}/5 in 10s...", stream=stream_name)
+                    await asyncio.sleep(10)
                 continue
 
+            capture_retries = 0
             current_output_dir = get_current_hourly_dir(stream_name)
             output_pattern = os.path.join(current_output_dir, f"%H%M_%d%m%y.mp3")
 
