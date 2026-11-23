@@ -26,6 +26,17 @@ the normal schedule:
 python fmscraper.py --capture-now
 ```
 
+To capture each stream at startup and begin the first recording at the next
+occurrence of a specific local clock time (which must align with the configured
+recording interval):
+
+```bash
+python fmscraper.py --start-at 1500
+```
+
+`--capture-now` and `--start-at` cannot be used together. After the first
+recording, the scraper follows its regular schedule.
+
 The scraper exits with an error if another `ffmpeg` process is already
 running. Use the same Python environment that provides Playwright; this
 project's local startup script may activate that environment before running
@@ -55,6 +66,14 @@ All scraper settings are in `config.json`:
 
 Pause intervals use `HHMM:HHMM` and support intervals crossing midnight.
 Recording files are stored under `<output_dir>/<DDMMYY>/<stream_name>/`.
+Recording starts at the next configured interval boundary after stream capture,
+and FFmpeg splits segments on those local wall-clock boundaries.
+Scheduled URL captures use one global queue, with at most one capture round per
+interval boundary. A stream that exhausts its retries gets priority at the next
+boundary after its first failed round. After two consecutive failed rounds, it
+returns to the back of the normal queue; a successful capture resets the failure
+count. Initial startup captures for `--capture-now` remain staggered, while
+`--start-at` captures all streams before the requested recording time.
 
 The daily startup schedule and log rotation are managed separately by the
 system crontab; they are not configured by this application.

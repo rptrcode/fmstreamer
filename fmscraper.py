@@ -3,7 +3,9 @@ import os
 import sys
 import json
 import asyncio
+import heapq
 import subprocess
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 
 def log(msg, stream=None, **kwargs):
@@ -125,7 +127,109 @@ if parsed_shutdown_time.strftime("%H:%M") != DAILY_SHUTDOWN_TIME:
     log("[-] Error: 'daily_shutdown_time' must be in HH:MM format.")
     sys.exit(1)
 
-M3U8_CAPTURE_LOCK = asyncio.Lock()
+class PriorityAsyncLock:
+    def __init__(self):
+        self._condition = asyncio.Condition()
+        self._waiters = []
+        self._next_ticket = 0
+        self._locked = False
+
+    @asynccontextmanager
+    async def acquire(self, priority=False):
+        async with self._condition:
+            waiter = (0 if priority else 1, self._next_ticket)
+            self._next_ticket += 1
+            heapq.heappush(self._waiters, waiter)
+            try:
+                while self._locked or self._waiters[0] != waiter:
+                    await self._condition.wait()
+                heapq.heappop(self._waiters)
+                self._locked = True
+            except BaseException:
+                self._waiters.remove(waiter)
+                heapq.heapify(self._waiters)
+                self._condition.notify_all()
+                raise
+
+        try:
+            yield
+        finally:
+            async with self._condition:
+                self._locked = False
+                self._condition.notify_all()
+
+
+M3U8_CAPTURE_LOCK = PriorityAsyncLock()
+
+
+class CaptureSlotScheduler:
+    def __init__(self):
+        self._condition = asyncio.Condition()
+        self._waiters = []
+        self._next_ticket = 0
+        self._next_slot_time = None
+        self._busy = False
+
+    @asynccontextmanager
+    async def reserve(self, requested_slot, priority=False):
+        async with self._condition:
+            waiter = (0 if priority else 1, self._next_ticket)
+            self._next_ticket += 1
+            heapq.heappush(self._waiters, waiter)
+            try:
+                while True:
+                    if not self._busy and self._waiters[0] == waiter:
+                        now = datetime.now()
+                        slot_time = requested_slot
+                        if slot_time + timedelta(seconds=5) < now:
+                            slot_time = get_next_interval_time(now)
+                        if self._next_slot_time and slot_time < self._next_slot_time:
+                            slot_time = self._next_slot_time
+
+                        wait_seconds = (slot_time - now).total_seconds()
+                        if wait_seconds <= 0:
+                            heapq.heappop(self._waiters)
+                            self._busy = True
+                            self._next_slot_time = slot_time + timedelta(
+                                minutes=CAPTURE_INTERVAL_MINUTES
+                            )
+                            break
+                        try:
+                            await asyncio.wait_for(
+                                self._condition.wait(), timeout=wait_seconds
+                            )
+                        except asyncio.TimeoutError:
+                            pass
+                    else:
+                        await self._condition.wait()
+            except BaseException:
+                if waiter in self._waiters:
+                    self._waiters.remove(waiter)
+                    heapq.heapify(self._waiters)
+                self._condition.notify_all()
+                raise
+
+        try:
+            yield slot_time
+        finally:
+            async with self._condition:
+                self._busy = False
+                self._condition.notify_all()
+
+
+CAPTURE_SLOT_SCHEDULER = CaptureSlotScheduler()
+
+
+@asynccontextmanager
+async def reserve_capture_slot(requested_slot, immediate, priority=False):
+    if immediate:
+        yield None
+    else:
+        async with CAPTURE_SLOT_SCHEDULER.reserve(
+            requested_slot, priority=priority
+        ) as slot_time:
+            yield slot_time
+
 
 from playwright.async_api import async_playwright
 
@@ -253,6 +357,37 @@ def get_next_capture_time(now, stream_index, stream_count, strictly_after=False)
     return next_mark
 
 
+def get_next_interval_time(now):
+    """Returns the next wall-clock interval boundary after now."""
+    next_mark = now.replace(second=0, microsecond=0)
+    next_mark -= timedelta(minutes=next_mark.minute % CAPTURE_INTERVAL_MINUTES)
+    return next_mark + timedelta(minutes=CAPTURE_INTERVAL_MINUTES)
+
+
+async def wait_for_segment_start(stream_name, parsed_pauses, requested_start_time=None):
+    """Wait until the requested or next interval boundary, respecting pauses."""
+    while True:
+        if requested_start_time is None:
+            start_time = get_next_interval_time(datetime.now())
+        else:
+            start_time = requested_start_time
+        await asyncio.sleep(max(0, (start_time - datetime.now()).total_seconds()))
+
+        if await wait_until_unpaused(stream_name, parsed_pauses):
+            requested_start_time = None
+            continue
+        if datetime.now() >= start_time + timedelta(seconds=1):
+            if requested_start_time is not None:
+                log(
+                    f"[!] Requested start time {start_time.strftime('%H:%M')} was missed; "
+                    "starting at the next interval boundary.",
+                    stream=stream_name,
+                )
+                requested_start_time = None
+            continue
+        return start_time
+
+
 async def capture_m3u8_for_stream(stream_name, page_url, parsed_pauses):
     """
     Connects via CDP, opens an isolated background tab for a specific stream, 
@@ -359,7 +494,9 @@ async def capture_m3u8_for_stream(stream_name, page_url, parsed_pauses):
     return None, False
 
 
-async def record_stream_worker(stream_config, stream_index, stream_count, capture_immediately=False):
+async def record_stream_worker(
+    stream_config, stream_index, stream_count, capture_immediately=False, requested_start_time=None
+):
     """
     A persistent background worker for a single stream. Loops indefinitely, 
     recapturing links and restarting FFmpeg at its assigned capture slots.
@@ -379,9 +516,18 @@ async def record_stream_worker(stream_config, stream_index, stream_count, captur
     try:
         first_capture_immediate = capture_immediately
         if first_capture_immediate:
-            startup_delay = CAPTURE_NOW_DELAY_SECONDS * (stream_index + 1)
+            startup_delay = (
+                0
+                if requested_start_time
+                else CAPTURE_NOW_DELAY_SECONDS * (stream_index + 1)
+            )
+            startup_description = (
+                f"scheduled for {requested_start_time.strftime('%H:%M')}"
+                if requested_start_time
+                else "starting immediately"
+            )
             log(
-                f"[+] --capture-now: first capture starts in {startup_delay} seconds "
+                f"[+] Initial capture {startup_description}; starts in {startup_delay} seconds "
                 f"(stream {stream_index + 1}/{stream_count}).",
                 stream=stream_name,
             )
@@ -392,6 +538,8 @@ async def record_stream_worker(stream_config, stream_index, stream_count, captur
             if first_capture_immediate
             else get_next_capture_time(datetime.now(), stream_index, stream_count)
         )
+        prioritize_next_capture = False
+        consecutive_failed_capture_rounds = 0
         while True:
             if not first_capture_immediate:
                 wait_until_capture = (scheduled_capture_time - datetime.now()).total_seconds()
@@ -407,49 +555,62 @@ async def record_stream_worker(stream_config, stream_index, stream_count, captur
             log(f"\n--- [Session #{session_count}] Starting cycle ---", stream=stream_name)
             m3u8_url = None
             pause_interrupted_capture = False
-            capture_slot_end = (
-                None
-                if first_capture_immediate
-                else scheduled_capture_time + timedelta(minutes=CAPTURE_INTERVAL_MINUTES)
-            )
-            for attempt in range(CAPTURE_RETRIES + 1):
-                if capture_slot_end and datetime.now() >= capture_slot_end:
-                    break
-                if get_current_pause_state(datetime.now(), parsed_pauses)[0]:
-                    pause_interrupted_capture = True
-                    break
+            requested_capture_slot = scheduled_capture_time
+            async with reserve_capture_slot(
+                scheduled_capture_time,
+                first_capture_immediate,
+                priority=prioritize_next_capture,
+            ) as capture_slot_start:
+                if capture_slot_start:
+                    if capture_slot_start != requested_capture_slot:
+                        log(
+                            f"[+] Capture moved to {capture_slot_start.strftime('%d %H:%M')} "
+                            "by the shared capture queue.",
+                            stream=stream_name,
+                        )
+                    scheduled_capture_time = capture_slot_start
+                    capture_slot_end = capture_slot_start + timedelta(
+                        minutes=CAPTURE_INTERVAL_MINUTES
+                    )
+                else:
+                    capture_slot_end = None
 
-                async with M3U8_CAPTURE_LOCK:
-                    is_paused = get_current_pause_state(datetime.now(), parsed_pauses)[0]
+                for attempt in range(CAPTURE_RETRIES + 1):
                     if capture_slot_end and datetime.now() >= capture_slot_end:
                         break
-                    if is_paused:
-                        pause_interrupted_capture = True
-                    else:
-                        m3u8_url, pause_interrupted_capture = await capture_m3u8_for_stream(
-                            stream_name, page_url, parsed_pauses
-                        )
-
-                if pause_interrupted_capture:
-                    break
-                if m3u8_url:
-                    break
-                if capture_slot_end and datetime.now() >= capture_slot_end:
-                    break
-                if attempt < CAPTURE_RETRIES:
-                    log(
-                        f"[-] Failed to capture URL. Retry {attempt + 1}/{CAPTURE_RETRIES} "
-                        f"in {CAPTURE_RETRY_DELAY_SECONDS}s...",
-                        stream=stream_name,
-                    )
-                    completed, _ = await await_unless_paused(
-                        lambda: asyncio.sleep(CAPTURE_RETRY_DELAY_SECONDS),
-                        stream_name,
-                        parsed_pauses,
-                    )
-                    if not completed:
+                    if get_current_pause_state(datetime.now(), parsed_pauses)[0]:
                         pause_interrupted_capture = True
                         break
+
+                    async with M3U8_CAPTURE_LOCK.acquire(priority=prioritize_next_capture):
+                        is_paused = get_current_pause_state(datetime.now(), parsed_pauses)[0]
+                        if capture_slot_end and datetime.now() >= capture_slot_end:
+                            break
+                        if is_paused:
+                            pause_interrupted_capture = True
+                        else:
+                            m3u8_url, pause_interrupted_capture = await capture_m3u8_for_stream(
+                                stream_name, page_url, parsed_pauses
+                            )
+
+                    if pause_interrupted_capture or m3u8_url:
+                        break
+                    if capture_slot_end and datetime.now() >= capture_slot_end:
+                        break
+                    if attempt < CAPTURE_RETRIES:
+                        log(
+                            f"[-] Failed to capture URL. Retry {attempt + 1}/{CAPTURE_RETRIES} "
+                            f"in {CAPTURE_RETRY_DELAY_SECONDS}s...",
+                            stream=stream_name,
+                        )
+                        completed, _ = await await_unless_paused(
+                            lambda: asyncio.sleep(CAPTURE_RETRY_DELAY_SECONDS),
+                            stream_name,
+                            parsed_pauses,
+                        )
+                        if not completed:
+                            pause_interrupted_capture = True
+                            break
 
             if pause_interrupted_capture:
                 await wait_until_unpaused(stream_name, parsed_pauses)
@@ -458,25 +619,51 @@ async def record_stream_worker(stream_config, stream_index, stream_count, captur
                 continue
 
             if not m3u8_url:
+                consecutive_failed_capture_rounds += 1
                 if capture_slot_end and datetime.now() >= capture_slot_end:
-                    log("[-] Capture slot missed or expired. Waiting for this stream's next scheduled slot.", stream=stream_name)
+                    failure_message = "[-] Capture slot missed or expired."
                 else:
+                    failure_message = (
+                        f"[-] URL capture failed after {CAPTURE_RETRIES} retries."
+                    )
+                if consecutive_failed_capture_rounds < 2:
                     log(
-                        f"[-] URL capture failed after {CAPTURE_RETRIES} retries. "
-                        "Waiting for this stream's next scheduled slot.",
+                        f"{failure_message} Prioritizing retry at the next interval "
+                        f"boundary (failure round {consecutive_failed_capture_rounds}/2).",
                         stream=stream_name,
                     )
+                    prioritize_next_capture = True
+                    scheduled_capture_time = get_next_interval_time(datetime.now())
+                else:
+                    log(
+                        f"{failure_message} Failed {consecutive_failed_capture_rounds} "
+                        "consecutive rounds; moving to the back of the capture queue.",
+                        stream=stream_name,
+                    )
+                    prioritize_next_capture = False
+                    scheduled_capture_time = get_next_interval_time(datetime.now())
                 first_capture_immediate = False
-                scheduled_capture_time = get_next_capture_time(datetime.now(), stream_index, stream_count)
                 continue
 
-            if first_capture_immediate:
-                next_capture_time = get_next_capture_time(
-                    datetime.now(), stream_index, stream_count, strictly_after=True
+            consecutive_failed_capture_rounds = 0
+            prioritize_next_capture = False
+            recording_start_time = await wait_for_segment_start(
+                stream_name,
+                parsed_pauses,
+                requested_start_time if session_count == 1 else None,
+            )
+            next_capture_time = (
+                capture_slot_start
+                + timedelta(minutes=CAPTURE_INTERVAL_MINUTES * stream_count)
+                if capture_slot_start
+                else get_next_capture_time(
+                    recording_start_time,
+                    stream_index,
+                    stream_count,
+                    strictly_after=True,
                 )
-                first_capture_immediate = False
-            else:
-                next_capture_time = scheduled_capture_time + timedelta(minutes=CAPTURE_INTERVAL_MINUTES * stream_count)
+            )
+            first_capture_immediate = False
 
             if await wait_until_unpaused(stream_name, parsed_pauses):
                 first_capture_immediate = False
@@ -499,14 +686,11 @@ async def record_stream_worker(stream_config, stream_index, stream_count, captur
                 "-b:a", AUDIO_BITRATE,
                 "-f", "segment",
                 "-segment_time", SEGMENT_TIME,
+                "-segment_atclocktime", "1",
                 "-strftime", "1",
                 "-reset_timestamps", "1",
                 output_pattern
             ]
-
-            if await wait_until_unpaused(stream_name, parsed_pauses):
-                scheduled_capture_time = get_next_capture_time(datetime.now(), stream_index, stream_count)
-                continue
 
             log(f"[FFmpeg] Recording. Will stop and recapture the M3U8 URL at {next_capture_time.strftime('%d %H:%M')}...", stream=stream_name)
 
@@ -567,12 +751,40 @@ async def stop_workers_at_configured_time(worker_tasks):
 
 async def main():
     parser = argparse.ArgumentParser(description="Capture and record configured radio streams.")
-    parser.add_argument(
+    startup_options = parser.add_mutually_exclusive_group()
+    startup_options.add_argument(
         "--capture-now",
         action="store_true",
         help="Capture each stream once immediately at startup, then follow its regular schedule.",
     )
+    startup_options.add_argument(
+        "--start-at",
+        metavar="HHMM",
+        help="Capture streams at startup and start the first recording at the next occurrence of this local time.",
+    )
     args = parser.parse_args()
+
+    requested_start_time = None
+    if args.start_at:
+        try:
+            parsed_start_time = datetime.strptime(args.start_at, "%H%M")
+        except ValueError:
+            parser.error("--start-at must be a valid time in HHMM format (for example, 1500).")
+        if parsed_start_time.strftime("%H%M") != args.start_at:
+            parser.error("--start-at must be a valid time in HHMM format (for example, 1500).")
+        if parsed_start_time.minute % CAPTURE_INTERVAL_MINUTES:
+            parser.error(
+                f"--start-at must be on a {CAPTURE_INTERVAL_MINUTES}-minute interval boundary."
+            )
+        now = datetime.now()
+        requested_start_time = now.replace(
+            hour=parsed_start_time.hour,
+            minute=parsed_start_time.minute,
+            second=0,
+            microsecond=0,
+        )
+        if requested_start_time <= now:
+            requested_start_time += timedelta(days=1)
 
     ffmpeg_pids = get_running_ffmpeg_pids()
     if ffmpeg_pids:
@@ -592,17 +804,31 @@ async def main():
         raw_pauses = stream.get("pause_time", [])
         parse_pause_intervals(raw_pauses, name)
 
-    startup_mode = (
-        f"with one startup capture per stream staggered by {CAPTURE_NOW_DELAY_SECONDS} seconds, "
-        "then scheduled slots"
-        if args.capture_now
-        else f"on scheduled {CAPTURE_INTERVAL_MINUTES}-minute slots"
-    )
+    if requested_start_time:
+        startup_mode = (
+            f"with the first recording scheduled for "
+            f"{requested_start_time.strftime('%d %H:%M')}"
+        )
+    elif args.capture_now:
+        startup_mode = (
+            f"with one startup capture per stream staggered by "
+            f"{CAPTURE_NOW_DELAY_SECONDS} seconds, then scheduled slots"
+        )
+    else:
+        startup_mode = f"on scheduled {CAPTURE_INTERVAL_MINUTES}-minute slots"
     log(f"[+] Starting {len(STREAMS)} stream(s) {startup_mode}, rotating through configured streams. Press Ctrl+C to stop all.")
     
     stream_count = len(STREAMS)
     worker_tasks = [
-        asyncio.create_task(record_stream_worker(stream, index, stream_count, args.capture_now))
+        asyncio.create_task(
+            record_stream_worker(
+                stream,
+                index,
+                stream_count,
+                args.capture_now or requested_start_time is not None,
+                requested_start_time,
+            )
+        )
         for index, stream in enumerate(STREAMS)
     ]
     shutdown_task = (
