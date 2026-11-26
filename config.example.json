@@ -1,0 +1,25 @@
+{
+  "cdp_url": "http://localhost:9222",
+  "output_dir": "./recordings",
+  "segment_time_seconds": 900,
+  "capture_interval_minutes": 15,
+  "status_refresh_seconds": 300,
+  "url_refresh_interval_hours": 3,
+  "url_capture_gap_seconds": 120,
+  "capture_retries": 5,
+  "capture_retry_delay_seconds": 60,
+  "page_navigation_timeout_ms": 60000,
+  "play_button_timeout_ms": 15000,
+  "daily_shutdown_enabled": false,
+  "daily_shutdown_time": "00:00",
+  "audio_bitrate": "192k",
+  "loglevel": "error",
+  "capture_timeout": 20,
+  "streams": [
+    {
+      "name": "Example_Station",
+      "page_url": "https://example.com/your-station-page",
+      "pause_time": []
+    }
+  ]
+}

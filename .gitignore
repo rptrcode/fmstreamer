@@ -2,3 +2,26 @@ __pycache__/
 *.py[cod]
 *$py.class
 *.log
+
+# Local configuration and credentials
+/config*.json
+!/config.example.json
+/.env
+/.env.*
+!.env.example
+/secrets/
+
+# Recording output and runtime files
+/fm_archive/
+/recordings/
+*.mp3
+/fmscraper_logs_*
+/.venv/
+/venv/
+/.pytest_cache/
+
+# Local-only notes, commands, and migration helper
+/1
+/copy_cmds
+/migrate_mp3_filenames.py
+/pause.txt

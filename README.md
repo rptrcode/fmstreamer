@@ -13,11 +13,17 @@ them as segmented MP3 files using FFmpeg.
 
 ## Running
 
-Run the scraper from this directory so it can load `config.json`:
+Create a local configuration from the example, then edit it for your
+environment and stream pages:
 
 ```bash
+cp config.example.json config.json
 python fmscraper.py
 ```
+
+`config.json` is intentionally ignored by Git because it may contain local
+stream lists, schedules, paths, or credentials. Do not commit credentials or
+temporary authorization tokens in stream URLs.
 
 For compatibility with older invocations, the following flag is accepted;
 startup URL captures are immediate by default:
@@ -47,7 +53,8 @@ startup script may activate that environment before running the scraper.
 
 ## Configuration
 
-All scraper settings are in `config.json`:
+All scraper settings are in your local `config.json`; the repository includes
+`config.example.json` with placeholder stream settings:
 
 | Setting | Description |
 | --- | --- |
