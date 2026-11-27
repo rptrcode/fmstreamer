@@ -1,117 +1,234 @@
 # FM Radio Stream Scraper
 
-This script captures radio stream URLs from configured station pages and records
-them as segmented MP3 files using FFmpeg.
+Capture radio stream URLs from station web pages and record the streams as
+wall-clock-aligned MP3 segments using FFmpeg.
+
+## Table of contents
+
+- [Features](#features)
+- [Requirements](#requirements)
+- [Configuration setup](#configuration-setup)
+- [Commands](#commands)
+  - [Start recording as soon as URLs are captured](#start-recording-as-soon-as-urls-are-captured)
+  - [Use the `--capture-now` compatibility option](#use-the---capture-now-compatibility-option)
+  - [Schedule the first recording with `--start-at`](#schedule-the-first-recording-with---start-at)
+  - [Display command help](#display-command-help)
+- [Configuration reference](#configuration-reference)
+- [Recording and recovery behavior](#recording-and-recovery-behavior)
+- [Console status and logs](#console-status-and-logs)
+- [Shutdown and scheduling](#shutdown-and-scheduling)
+
+## Features
+
+- Captures each stream URL in a dedicated browser tab through Chromium's
+  Chrome DevTools Protocol (CDP) endpoint.
+- Starts recording after a stream's first URL is captured. URL captures are
+  serialized across all streams, with a configurable delay after each capture
+  finishes before another begins.
+- Refreshes each stream URL on its own schedule. A successful capture schedules
+  that stream's next refresh relative to the capture time.
+- Compares the complete URLs, including query strings. If a refreshed URL is
+  unchanged, its current FFmpeg process continues. If it differs, the old
+  process is stopped and recording switches to the new URL immediately.
+- Keeps an active FFmpeg process running if a scheduled URL refresh fails.
+  Failed captures are retried; an unexpected FFmpeg exit triggers a fresh URL
+  capture and recovery attempt.
+- Supports per-stream daily pause windows, including windows crossing
+  midnight. Recording and URL capture pause during the configured window; a
+  fresh URL is captured before recording resumes.
+- Splits output at local wall-clock interval boundaries. With the example
+  configuration, segments align to `:00`, `:15`, `:30`, and `:45`.
+- Checks for a same-name output file before starting a recording. If that
+  minute's file already exists, it waits until the next minute and checks
+  again. This avoids overwriting existing output; it does not add a delay when
+  there is no collision.
+- Prints a status table at startup and at the configured interval, including
+  URL state, FFmpeg state and PID, next scheduled action/time, and stopped
+  reason.
+- Runs FFmpeg with terminal input disabled so it cannot change console echo or
+  consume keystrokes intended for the shell.
+- Emits lifecycle events such as `url_capture`, `stream_record_started`, and
+  `stream_recording_stopped`. Captured stream URLs are not printed.
+- Stops worker tasks and their FFmpeg processes on Ctrl+C or configured daily
+  shutdown.
+
+Recording starts, URL switches, pauses, shutdowns, and process failures can
+produce a shorter segment than the configured interval. FFmpeg segments remain
+aligned to local clock boundaries.
 
 ## Requirements
 
-- Python with the `playwright` package installed in the environment used to run
-  the script.
-- A Chromium browser available through the configured Chrome DevTools Protocol
-  (CDP) URL.
-- `ffmpeg` and `pgrep` available on `PATH`.
+- Python 3.9 or later.
+- The `playwright` Python package.
+- Chromium running with remote debugging/CDP enabled at the configured
+  `cdp_url`. The scraper connects to the existing browser; it does not launch
+  or install Chromium.
+- `ffmpeg` (with the `libmp3lame` encoder) and `pgrep` available on `PATH`.
+- A station page with a visible player control matching `#play_pause_button`
+  that causes an `.m3u8` request when clicked.
 
-## Running
+Install the Python dependency in the environment used to run the scraper:
 
-Create a local configuration from the example, then edit it for your
-environment and stream pages:
+```bash
+python -m pip install playwright
+```
+
+Configure Chromium's CDP endpoint and make sure it is reachable before
+starting the scraper.
+
+## Configuration setup
+
+The application reads `config.json` from the current working directory. Create
+it from the tracked example and customize it locally:
 
 ```bash
 cp config.example.json config.json
+```
+
+Edit `config.json` for your CDP endpoint, output location, station pages, and
+pause schedules. Then run one of the commands in [Commands](#commands).
+
+`config.json` is intentionally ignored by Git. Keep private station lists,
+local schedules, credentials, and temporary authorization tokens in the local
+file; do not commit them.
+
+## Commands
+
+Run commands from the project directory so the scraper can find `config.json`.
+Use `python3` instead of `python` if that is how Python is named in your
+environment.
+
+### Start recording as soon as URLs are captured
+
+```bash
 python fmscraper.py
 ```
 
-`config.json` is intentionally ignored by Git because it may contain local
-stream lists, schedules, paths, or credentials. Do not commit credentials or
-temporary authorization tokens in stream URLs.
+This is the normal mode. The scraper starts URL capture immediately, then
+starts each stream's FFmpeg recording as soon as that stream's URL is captured.
+Keep the process running to continue scheduled URL refreshes and recording.
 
-For compatibility with older invocations, the following flag is accepted;
-startup URL captures are immediate by default:
+### Use the `--capture-now` compatibility option
 
 ```bash
 python fmscraper.py --capture-now
 ```
 
-To capture each stream at startup and begin the first recording at the next
-occurrence of a specific local clock time (which must align with the configured
-recording interval):
+This legacy option is retained for compatibility. It has the same behavior as
+running `python fmscraper.py` with no arguments: URL capture starts immediately.
+It cannot be combined with `--start-at`.
+
+### Schedule the first recording with `--start-at`
 
 ```bash
 python fmscraper.py --start-at 1500
 ```
 
-URL capture starts immediately at startup by default; `--capture-now` remains
-available as a compatibility alias. `--capture-now` and `--start-at` cannot be
-used together. `--start-at` captures URLs at startup but delays the first
-recording until the requested local time. If a stream's URL capture is still
-in progress at that time, that stream starts recording as soon as its URL is
-ready; it does not wait for another interval boundary.
+Replace `1500` with the desired local time in 24-hour `HHMM` format. The
+scraper captures URLs immediately but delays the first recording until the next
+occurrence of that time. The requested time must align with the configured
+segment interval. For example, with a 15-minute interval, use a time ending in
+`00`, `15`, `30`, or `45`.
 
-The scraper exits with an error if any `ffmpeg` process is already running.
-Use the same Python environment that provides Playwright; this project's local
-startup script may activate that environment before running the scraper.
+If a stream's URL is not ready by the requested time, that stream starts as
+soon as its URL is captured; it does not wait for the next interval boundary.
+Do not use this option together with `--capture-now`.
 
-## Configuration
+### Display command help
 
-All scraper settings are in your local `config.json`; the repository includes
-`config.example.json` with placeholder stream settings:
+```bash
+python fmscraper.py --help
+```
+
+Prints the available command-line options and exits without starting captures
+or FFmpeg.
+
+At startup, the scraper exits if it detects **any** running process named
+`ffmpeg`, not just one started for a configured stream. Stop existing FFmpeg
+processes before starting the scraper.
+
+## Configuration reference
+
+The values below describe the settings in `config.example.json`. The values in
+your local `config.json` take effect at startup.
 
 | Setting | Description |
 | --- | --- |
 | `cdp_url` | Chromium CDP endpoint used for page capture. |
-| `output_dir` | Base directory for recordings; relative paths are resolved from the working directory. |
-| `segment_time_seconds` | Length of each output segment in seconds; must equal `capture_interval_minutes` × 60. |
-| `capture_interval_minutes` | Wall-clock segment interval in minutes; must be a positive divisor of 60. |
-| `status_refresh_seconds` | Interval in seconds between console status table updates; defaults to 300 seconds (5 minutes) and must be a positive integer. |
-| `url_refresh_interval_hours` | Time between successful URL captures for each stream; defaults to 3 hours. |
-| `url_capture_gap_seconds` | Minimum delay between completion of one URL capture and the start of the next capture across all streams; defaults to 120 seconds. |
-| `capture_retries` | Failed capture attempts per retry cycle before logging that retries continue. |
-| `capture_retry_delay_seconds` | Delay between capture retries. |
-| `page_navigation_timeout_ms` | Page navigation timeout in milliseconds. |
-| `play_button_timeout_ms` | Player button visibility timeout in milliseconds. |
-| `capture_timeout` | Maximum time, in seconds, to wait for a stream URL after starting playback. |
-| `audio_bitrate` | FFmpeg MP3 audio bitrate. |
+| `output_dir` | Base recording directory. Relative paths are resolved from the working directory. |
+| `segment_time_seconds` | FFmpeg segment duration in seconds. Must equal `capture_interval_minutes` × 60. |
+| `capture_interval_minutes` | Wall-clock segment interval in minutes. Must be a positive divisor of 60. |
+| `status_refresh_seconds` | Time between console status table updates. The example uses 300 seconds (5 minutes); must be a positive integer. |
+| `url_refresh_interval_hours` | Time between successful URL captures for each stream. The example uses 3 hours. |
+| `url_capture_gap_seconds` | Minimum delay from the end of one URL capture to the start of the next capture across all streams. The example uses 120 seconds. |
+| `capture_retries` | Retry-count threshold for logging that capture retries will continue. This does not cap or disable retries. |
+| `capture_retry_delay_seconds` | Minimum delay before retrying a failed URL capture. The shared URL-capture gap may make the actual delay longer. |
+| `page_navigation_timeout_ms` | Maximum page navigation wait in milliseconds. |
+| `play_button_timeout_ms` | Maximum wait for the player button to become visible, in milliseconds. |
+| `capture_timeout` | Maximum time, in seconds, to wait for an `.m3u8` request after starting playback. |
+| `audio_bitrate` | MP3 audio bitrate passed to FFmpeg. |
 | `loglevel` | FFmpeg log level. |
-| `daily_shutdown_enabled` | Whether the scraper stops all workers at the configured daily time. |
-| `daily_shutdown_time` | Local time for daily shutdown, in 24-hour `HH:MM` format. |
-| `streams` | Stations to capture, each with a `name`, `page_url`, and optional `pause_time` intervals. |
+| `daily_shutdown_enabled` | Whether to stop all workers at `daily_shutdown_time`. |
+| `daily_shutdown_time` | Local daily shutdown time in 24-hour `HH:MM` format. |
+| `streams` | Stream definitions. Each entry requires `name` and `page_url`; `pause_time` is optional. |
 
-Pause intervals use `HHMM:HHMM` and support intervals crossing midnight.
-Recording files are stored under `<output_dir>/<DDMMYY>/<stream_name>/`.
-Each stream starts recording immediately after its initial URL is captured,
-unless `--start-at` was provided. URL captures never overlap: a shared
-coordinator enforces the configured gap after each capture completes. While a
-stream's URL is being refreshed, its current FFmpeg recording continues.
-Successful captures schedule the next refresh relative to that stream's last
-successful capture. URLs are compared exactly, including their query strings.
-An identical complete URL keeps the current FFmpeg process; a changed URL
-stops that process and starts a new one immediately. Failed refreshes leave an
-active recording untouched and are retried.
-The next retry waits at least `capture_retry_delay_seconds`; the shared
-`url_capture_gap_seconds` may make the actual wait longer.
+`capture_interval_minutes` must divide 60, and `segment_time_seconds` must be
+exactly that interval in seconds. For example, 15 minutes requires
+`segment_time_seconds: 900`.
 
-When a configured pause begins, the stream's FFmpeg process is stopped and
-URL captures are suspended. On resume, a fresh URL capture is required before
-recording starts again. Application shutdown also stops the stream workers and
-their FFmpeg processes.
+Each stream's `pause_time` is a list of `HHMM:HHMM` intervals in local time.
+Intervals can cross midnight; for example, `2315:0550` pauses from 23:15 until
+05:50. Use an empty list when a stream has no pause windows.
 
-FFmpeg output segments remain aligned to local wall-clock interval boundaries
-(`:00`, `:15`, `:30`, `:45` with a 15-minute interval). Immediate recording
-starts and URL changes can produce a shortened segment; pauses, shutdown, or
-process failures can also end a segment early. Segment filenames use the
-`HHMM_DDMMYY.mp3` format (for example, `1439_251126.mp3`) without a per-run
-session ID. Before recording starts, the application checks whether the
-current minute's output filename already exists; if it does, recording waits
-until the next minute boundary and checks again. If FFmpeg exits unexpectedly,
-the worker immediately queues a fresh URL capture and restarts recording after
-the shared capture gap permits it.
+## Recording and recovery behavior
 
-The status table prints at startup and then every `status_refresh_seconds`
-(300 seconds by default; change this value in `config.json` to adjust the
-interval). It reports each stream's URL state, FFmpeg state and PID, next
-scheduled action and time, and a stopped reason. Lifecycle logs use events
-such as `url_capture`, `stream_record_started`, and
-`stream_recording_stopped`; captured URLs are not printed.
+Recordings are stored under:
 
-The daily startup schedule and log rotation are managed separately by the
-system crontab; they are not configured by this application.
+```text
+<output_dir>/<DDMMYY>/<stream_name>/<HHMM>_<DDMMYY>.mp3
+```
+
+For example, `./recordings/251126/Example_Station/1439_251126.mp3`.
+Filenames do not include a per-run session ID. If the file for the current
+minute already exists, the worker waits until the next minute boundary and
+checks the candidate filename again. Otherwise it starts recording without
+waiting for a minute or segment boundary.
+
+URL captures run one at a time across streams. The configured capture gap is
+measured from the completion of one capture to the start of the next. A
+successful capture schedules the next refresh for that stream relative to the
+success time.
+
+The full captured URL is compared exactly, including its query string. A
+matching URL leaves a healthy FFmpeg process untouched. A changed URL stops
+the current process and switches to the new URL immediately. A failed refresh
+does not stop an otherwise healthy recording; the worker retries the capture.
+If FFmpeg exits unexpectedly, the worker requests a fresh URL and attempts to
+restart recording as soon as the shared capture scheduler allows.
+
+During a configured pause, any running FFmpeg process is stopped and pending
+URL capture operations are suspended or cancelled. When the pause ends, the
+worker captures a fresh URL before restarting FFmpeg.
+
+## Console status and logs
+
+The status table prints once at startup and then every `status_refresh_seconds`
+(300 seconds with the example configuration). It includes each stream's
+captured-URL state, whether FFmpeg is active, its PID when active, the next
+scheduled action and time, and the reason recording is stopped when
+applicable.
+
+Lifecycle log events include URL capture started/succeeded/failed, recording
+started/stopped, delayed recording start due to a filename collision, and
+worker errors. Captured `.m3u8` URLs are not written to the console logs.
+
+## Shutdown and scheduling
+
+Press Ctrl+C to stop the application cleanly. Avoid Ctrl+Z: on Unix-like
+systems it suspends the process rather than shutting it down, so stream workers
+and FFmpeg may not be cleaned up until the process is resumed and stopped.
+FFmpeg is started with terminal input disabled. If `daily_shutdown_enabled` is
+true, workers are also stopped at `daily_shutdown_time` using the machine's
+local clock. An external system scheduler (such as cron or systemd) can be
+used to start the scraper; startup scheduling is not managed by the
+application.
