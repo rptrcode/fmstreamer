@@ -1,3 +1,19 @@
+"""Capture configured radio streams by discovering M3U8 URLs and recording them with FFmpeg.
+
+Top-level flow:
+1. Load and validate config.json, including stream names, page URLs, timing, pause windows,
+   output settings, and the optional daily shutdown.
+2. Start main(), which validates that FFmpeg is not already running and initializes status,
+   URL-capture serialization, stream worker tasks, status printing, and daily shutdown.
+3. Each record_stream_worker() independently refreshes its stream URL, observes pause
+   intervals, starts or restarts FFmpeg, detects unexpected exits, and cleans up on shutdown.
+4. UrlCaptureCoordinator.capture() serializes browser-based URL discovery across streams and
+   applies the configured gap and pause checks.
+5. capture_m3u8_for_stream() opens an isolated browser context, clicks the play control, watches
+   network requests for an M3U8 URL, and closes the page/context.
+6. start_ffmpeg_recording()/stop_ffmpeg_recording() manage segment MP3 recording and process logs.
+"""
+
 import argparse
 import os
 import sys
@@ -10,10 +26,7 @@ STREAM_STATUS = {}
 
 
 def log(msg, stream=None, **kwargs):
-    """
-    Centralized logging function: handles timestamping, optional stream tagging,
-    newline preservation, and output flushing.
-    """
+    """Print a timestamped, optionally stream-tagged message and flush stdout."""
     prefix = ""
     if isinstance(msg, str) and msg.startswith("\n"):
         prefix = "\n"
@@ -24,15 +37,18 @@ def log(msg, stream=None, **kwargs):
 
 
 def update_stream_status(stream_name, **updates):
+    """Merge status fields for a stream into the shared STREAM_STATUS entry."""
     STREAM_STATUS[stream_name].update(updates)
 
 
 def log_lifecycle_event(event, stream_name, **fields):
+    """Write a key=value lifecycle event to the central stream log."""
     details = " ".join(f"{key}={value}" for key, value in fields.items())
     log(f"event={event}" + (f" {details}" if details else ""), stream=stream_name)
 
 
 def print_stream_status():
+    """Render a snapshot table of URL capture and FFmpeg state for every stream."""
     now = datetime.now()
     stream_width = max(len("Stream"), *(len(name) for name in STREAM_STATUS))
     reason_width = max(
@@ -77,17 +93,20 @@ def print_stream_status():
 
 
 async def print_stream_status_periodically():
+    """Refresh the stream status table at the configured interval until cancelled."""
     while True:
         print_stream_status()
         await asyncio.sleep(STATUS_REFRESH_SECONDS)
 
 
 def log_ffmpeg_output(stderr, stream_name):
+    """Forward each line from an FFmpeg stderr pipe into the stream log."""
     for line in stderr:
         log(line.rstrip("\r\n"), stream=stream_name)
 
 
 def get_running_ffmpeg_pids():
+    """Return running FFmpeg PIDs or exit with an error if process discovery fails."""
     try:
         result = subprocess.run(
             ["pgrep", "-x", "ffmpeg"],
@@ -110,6 +129,7 @@ def get_running_ffmpeg_pids():
 
 class UrlCaptureCoordinator:
     def __init__(self, gap_seconds):
+        """Initialize the shared capture lock and minimum gap between captures."""
         self._gap = timedelta(seconds=gap_seconds)
         self._lock = asyncio.Lock()
         self._last_capture_finished = None
@@ -117,9 +137,11 @@ class UrlCaptureCoordinator:
         self._accepting = True
 
     def stop_accepting(self):
+        """Prevent future captures, allowing active callers to observe shutdown."""
         self._accepting = False
 
     def _waiting_reason(self, stream_name):
+        """Build a status reason that identifies this stream as waiting for a capture slot."""
         reason = STREAM_STATUS[stream_name]["stopped_reason"]
         if reason and "waiting for shared capture slot" not in reason:
             return f"{reason}; waiting for shared capture slot"
@@ -128,6 +150,7 @@ class UrlCaptureCoordinator:
         return "Waiting for shared capture slot"
 
     async def capture(self, stream_name, page_url, parsed_pauses, on_wait=None):
+        """Serialize browser capture, enforce pauses and gaps, then return the stream URL."""
         if not self._accepting:
             raise asyncio.CancelledError
         acquire_task = asyncio.create_task(self._lock.acquire())
@@ -318,10 +341,7 @@ if parsed_shutdown_time.strftime("%H:%M") != DAILY_SHUTDOWN_TIME:
 from playwright.async_api import async_playwright
 
 def get_current_hourly_dir(stream_name):
-    """
-    Creates and returns the output directory for a stream and date.
-    Files are stored in: date/stream_name/
-    """
+    """Create and return today's output directory as BASE_OUTPUT_DIR/DDMMYY/stream_name."""
     now = datetime.now()
     date_str = now.strftime("%d%m%y")
 
@@ -331,10 +351,7 @@ def get_current_hourly_dir(stream_name):
 
 
 def parse_pause_intervals(raw_intervals, stream_name=""):
-    """
-    Parses a list of 'HHMM:HHMM' pause time strings into:
-    [((start_hour, start_min), (end_hour, end_min), raw_string), ...]
-    """
+    """Parse HHMM:HHMM strings into start/end tuples and exit on invalid configuration."""
     parsed = []
     for item in raw_intervals:
         try:
@@ -351,10 +368,7 @@ def parse_pause_intervals(raw_intervals, stream_name=""):
 
 
 def get_current_pause_state(now, parsed_intervals):
-    """
-    Checks if 'now' falls inside any configured pause window.
-    Returns: (is_paused, remaining_seconds, raw_interval_str, end_datetime)
-    """
+    """Return pause status, remaining seconds, source text, and end time for a given moment."""
     now_minutes = now.hour * 60 + now.minute
 
     for (sh, sm), (eh, em), raw in parsed_intervals:
@@ -384,7 +398,7 @@ def get_current_pause_state(now, parsed_intervals):
 
 
 async def wait_until_unpaused(stream_name, parsed_pauses):
-    """Waits out any active pause windows, including directly adjacent windows."""
+    """Wait through active pause windows and report whether the stream resumed from a pause."""
     was_paused = False
     while True:
         is_paused, wait_secs, raw_pause, end_dt = get_current_pause_state(datetime.now(), parsed_pauses)
@@ -404,7 +418,7 @@ async def wait_until_unpaused(stream_name, parsed_pauses):
 
 
 async def await_unless_paused(operation, stream_name, parsed_pauses):
-    """Runs an async operation unless the stream enters a pause window."""
+    """Run one async browser operation while cancelling it immediately if a pause begins."""
     task = asyncio.create_task(operation())
     try:
         while True:
@@ -425,10 +439,7 @@ async def await_unless_paused(operation, stream_name, parsed_pauses):
 
 
 async def capture_m3u8_for_stream(stream_name, page_url, parsed_pauses):
-    """
-    Connects via CDP, opens an isolated background tab for a specific stream, 
-    clicks #play_pause_button, captures the m3u8 link, and closes only that tab.
-    """
+    """Discover one stream M3U8 URL through CDP and close only its isolated browser context."""
     captured_m3u8 = []
     browser = None
     context = None
@@ -465,6 +476,7 @@ async def capture_m3u8_for_stream(stream_name, page_url, parsed_pauses):
             return None, True
 
         def handle_request(request):
+            """Record the first new M3U8 request seen for this stream page."""
             if ".m3u8" in request.url and request.url not in captured_m3u8:
                 captured_m3u8.append(request.url)
                 log_lifecycle_event("url_capture", stream_name, status="url_found")
@@ -531,6 +543,7 @@ async def capture_m3u8_for_stream(stream_name, page_url, parsed_pauses):
 
 
 async def stop_ffmpeg_recording(stream_name, process, log_task, reason):
+    """Gracefully stop FFmpeg, drain stderr logging, and update lifecycle/status state."""
     if process.poll() is None:
         try:
             process.terminate()
@@ -557,6 +570,7 @@ async def stop_ffmpeg_recording(stream_name, process, log_task, reason):
 
 
 def start_ffmpeg_recording(stream_name, m3u8_url):
+    """Spawn FFmpeg for an M3U8 URL, segment MP3 output, and its stderr logging task."""
     current_output_dir = get_current_hourly_dir(stream_name)
     output_pattern = os.path.join(
         current_output_dir,
@@ -564,6 +578,7 @@ def start_ffmpeg_recording(stream_name, m3u8_url):
     )
     cmd = [
         "ffmpeg",
+        "-nostdin",
         "-loglevel", LOG_LEVEL,
         "-hide_banner",
         "-reconnect", "1",
@@ -610,6 +625,7 @@ async def record_stream_worker(
     capture_coordinator,
     requested_start_time=None,
 ):
+    """Own one stream's capture, pause, retry, recording, and shutdown lifecycle."""
     stream_name = stream_config.get("name")
     page_url = stream_config.get("page_url")
     raw_pauses = stream_config.get("pause_time", [])
@@ -626,6 +642,7 @@ async def record_stream_worker(
     retry_count = 0
 
     async def report_unexpected_exit():
+        """Detect and report an exited FFmpeg process, then schedule URL re-capture."""
         nonlocal process, ffmpeg_log_task, current_url, next_capture_time
         if process is None or process.poll() is None:
             return
@@ -649,6 +666,7 @@ async def record_stream_worker(
         )
 
     async def launch_recording():
+        """Avoid duplicate output files and launch FFmpeg when the stream is ready to record."""
         nonlocal process, ffmpeg_log_task, current_url, next_capture_time
         is_paused, _, raw_pause, _ = get_current_pause_state(
             datetime.now(), parsed_pauses
@@ -732,6 +750,7 @@ async def record_stream_worker(
         return True
 
     async def stop_for_pause(reason):
+        """Stop recording and clear active URL state when a pause or pause interruption occurs."""
         nonlocal process, ffmpeg_log_task, current_url, next_capture_time
         if process is not None:
             await stop_ffmpeg_recording(
@@ -944,6 +963,7 @@ async def record_stream_worker(
 
 
 async def stop_workers_at_configured_time(worker_tasks, capture_coordinator):
+    """Wait until the daily shutdown time, then reject captures and cancel all workers."""
     now = datetime.now()
     shutdown_time = datetime.strptime(DAILY_SHUTDOWN_TIME, "%H:%M").time()
     shutdown_at = now.replace(
@@ -966,6 +986,7 @@ async def stop_workers_at_configured_time(worker_tasks, capture_coordinator):
 
 
 async def main():
+    """Parse CLI options, initialize shared services, run workers, and perform final cleanup."""
     parser = argparse.ArgumentParser(description="Capture and record configured radio streams.")
     startup_options = parser.add_mutually_exclusive_group()
     startup_options.add_argument(
@@ -1094,4 +1115,4 @@ if __name__ == "__main__":
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
-        log("\n[!] Application interrupted by user (Ctrl+C / Ctrl+Z). Exiting...")
+        log("\n[!] Application interrupted by user (Ctrl+C). Exiting...")

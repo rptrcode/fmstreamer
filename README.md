@@ -8,6 +8,8 @@ wall-clock-aligned MP3 segments using FFmpeg.
 - [Features](#features)
 - [Requirements](#requirements)
 - [Configuration setup](#configuration-setup)
+- [Code flow](#code-flow)
+- [Implementation reference](#implementation-reference)
 - [Commands](#commands)
   - [Start recording as soon as URLs are captured](#start-recording-as-soon-as-urls-are-captured)
   - [Use the `--capture-now` compatibility option](#use-the---capture-now-compatibility-option)
@@ -91,6 +93,63 @@ pause schedules. Then run one of the commands in [Commands](#commands).
 `config.json` is intentionally ignored by Git. Keep private station lists,
 local schedules, credentials, and temporary authorization tokens in the local
 file; do not commit them.
+
+## Code flow
+
+The following sequence describes the application's normal execution path:
+
+1. `fmscraper.py` loads `config.json`, validates required settings and stream
+   definitions, and resolves optional URL-refresh and capture-gap settings.
+2. `main()` parses `--capture-now` and `--start-at`, rejects overlapping
+   startup options or invalid times, and prevents startup when FFmpeg or
+   configured streams are unavailable.
+3. `main()` initializes shared stream status, creates one URL-capture
+   coordinator, and starts one `record_stream_worker()` task per stream.
+4. Each worker waits for configured pause windows to end, requests a stream
+   URL from the coordinator, and schedules URL refreshes independently.
+5. `UrlCaptureCoordinator.capture()` grants one browser capture at a time,
+   waits out pauses and the shared capture gap, and calls
+   `capture_m3u8_for_stream()`.
+6. The capture function connects through Chromium CDP, opens an isolated
+   browser context, navigates to the station page, clicks
+   `#play_pause_button`, and records the first `.m3u8` network request.
+7. The worker compares the complete captured URL with the URL currently used
+   for recording. An unchanged URL keeps FFmpeg running; a changed URL stops
+   the old process and starts a new one.
+8. `start_ffmpeg_recording()` launches FFmpeg with wall-clock-aligned MP3
+   segments. Recording and URL state continue independently until a pause,
+   process failure, daily shutdown, or Ctrl+C ends the run.
+9. Cleanup cancels worker and status tasks, stops FFmpeg processes gracefully,
+   and rejects any pending URL captures.
+
+## Implementation reference
+
+| Function or class | Purpose |
+| --- | --- |
+| `log()` | Prints timestamped, optionally stream-tagged output and flushes stdout. |
+| `update_stream_status()` | Updates one stream's shared status fields. |
+| `log_lifecycle_event()` | Writes structured key/value lifecycle events. |
+| `print_stream_status()` | Renders the console status table once. |
+| `print_stream_status_periodically()` | Reprints status at the configured refresh interval. |
+| `log_ffmpeg_output()` | Forwards FFmpeg stderr lines to the stream log. |
+| `get_running_ffmpeg_pids()` | Detects existing `ffmpeg` processes and prevents conflicting startup. |
+| `UrlCaptureCoordinator` | Serializes browser captures and enforces pauses and the shared gap. |
+| `capture()` | Acquires the shared capture slot and runs one coordinated URL capture. |
+| `stop_accepting()` | Stops the coordinator from accepting future URL captures. |
+| `get_current_hourly_dir()` | Creates and returns today's `<output_dir>/<DDMMYY>/<stream>` directory. |
+| `parse_pause_intervals()` | Converts `HHMM:HHMM` strings into validated pause tuples. |
+| `get_current_pause_state()` | Determines whether a time is paused and when that pause ends. |
+| `wait_until_unpaused()` | Waits through one or more adjacent pause windows. |
+| `await_unless_paused()` | Runs a browser operation and cancels it if a pause begins. |
+| `capture_m3u8_for_stream()` | Discovers one M3U8 URL through Chromium CDP and cleans up its context. |
+| `stop_ffmpeg_recording()` | Stops one FFmpeg process, drains stderr logging, and records the reason. |
+| `start_ffmpeg_recording()` | Starts segmented MP3 recording for a captured M3U8 URL. |
+| `record_stream_worker()` | Owns one stream's URL refresh, retry, pause, recording, and recovery loop. |
+| `report_unexpected_exit()` | Handles an exited FFmpeg process and schedules URL re-capture. |
+| `launch_recording()` | Checks duplicate output names and starts FFmpeg when ready. |
+| `stop_for_pause()` | Stops recording and clears URL state during a pause. |
+| `stop_workers_at_configured_time()` | Cancels all workers at the configured local daily shutdown time. |
+| `main()` | Initializes all tasks and services, runs them, and cleans up on exit. |
 
 ## Commands
 
