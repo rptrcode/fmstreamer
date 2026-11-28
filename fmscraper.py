@@ -15,12 +15,14 @@ Top-level flow:
 """
 
 import argparse
-import os
-import sys
-import json
 import asyncio
+import os
 import subprocess
+import sys
 from datetime import datetime, timedelta
+
+from instance_lock import acquire_instance_lock, get_inherited_instance_lock
+from settings import ConfigurationError, load_config
 
 STREAM_STATUS = {}
 
@@ -241,104 +243,8 @@ class UrlCaptureCoordinator:
                 self._lock.release()
 
 
-# Load configuration from config.json
 CONFIG_FILE = "config.json"
-if not os.path.exists(CONFIG_FILE):
-    log(f"[-] Error: Configuration file '{CONFIG_FILE}' not found. Exiting...")
-    sys.exit(1)
 
-with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-    try:
-        config = json.load(f)
-    except json.JSONDecodeError as e:
-        log(f"[-] Error: Failed to parse '{CONFIG_FILE}': {e}. Exiting...")
-        sys.exit(1)
-
-required_keys = [
-    "cdp_url",
-    "output_dir",
-    "segment_time_seconds",
-    "capture_interval_minutes",
-    "capture_retries",
-    "capture_retry_delay_seconds",
-    "page_navigation_timeout_ms",
-    "play_button_timeout_ms",
-    "status_refresh_seconds",
-    "daily_shutdown_enabled",
-    "daily_shutdown_time",
-    "audio_bitrate",
-    "loglevel",
-    "capture_timeout",
-    "streams",
-]
-missing_keys = [k for k in required_keys if k not in config]
-if missing_keys:
-    log(f"[-] Error: Missing required configuration keys in '{CONFIG_FILE}': {', '.join(missing_keys)}. Exiting...")
-    sys.exit(1)
-
-CDP_URL = config["cdp_url"]
-BASE_OUTPUT_DIR = config["output_dir"]
-SEGMENT_TIME = str(config["segment_time_seconds"])
-CAPTURE_INTERVAL_MINUTES = config["capture_interval_minutes"]
-CAPTURE_RETRIES = config["capture_retries"]
-CAPTURE_RETRY_DELAY_SECONDS = config["capture_retry_delay_seconds"]
-PAGE_NAVIGATION_TIMEOUT_MS = config["page_navigation_timeout_ms"]
-PLAY_BUTTON_TIMEOUT_MS = config["play_button_timeout_ms"]
-STATUS_REFRESH_SECONDS = config["status_refresh_seconds"]
-URL_REFRESH_INTERVAL_HOURS = config.get("url_refresh_interval_hours", 3)
-URL_CAPTURE_GAP_SECONDS = config.get("url_capture_gap_seconds", 120)
-DAILY_SHUTDOWN_ENABLED = config["daily_shutdown_enabled"]
-DAILY_SHUTDOWN_TIME = config["daily_shutdown_time"]
-AUDIO_BITRATE = config["audio_bitrate"]
-LOG_LEVEL = config["loglevel"]
-CAPTURE_TIMEOUT = config["capture_timeout"]
-STREAMS = config["streams"]
-if (
-    type(CAPTURE_INTERVAL_MINUTES) is not int
-    or CAPTURE_INTERVAL_MINUTES <= 0
-    or 60 % CAPTURE_INTERVAL_MINUTES != 0
-):
-    log("[-] Error: 'capture_interval_minutes' must be a positive integer that divides 60.")
-    sys.exit(1)
-if type(config["segment_time_seconds"]) is not int or config["segment_time_seconds"] <= 0:
-    log("[-] Error: 'segment_time_seconds' must be a positive integer.")
-    sys.exit(1)
-if config["segment_time_seconds"] != CAPTURE_INTERVAL_MINUTES * 60:
-    log(
-        "[-] Error: 'segment_time_seconds' must equal "
-        "'capture_interval_minutes' multiplied by 60."
-    )
-    sys.exit(1)
-if type(CAPTURE_RETRIES) is not int or CAPTURE_RETRIES < 0:
-    log("[-] Error: 'capture_retries' must be a non-negative integer.")
-    sys.exit(1)
-for key, value in (
-    ("capture_retry_delay_seconds", CAPTURE_RETRY_DELAY_SECONDS),
-    ("page_navigation_timeout_ms", PAGE_NAVIGATION_TIMEOUT_MS),
-    ("play_button_timeout_ms", PLAY_BUTTON_TIMEOUT_MS),
-    ("status_refresh_seconds", STATUS_REFRESH_SECONDS),
-    ("url_refresh_interval_hours", URL_REFRESH_INTERVAL_HOURS),
-    ("url_capture_gap_seconds", URL_CAPTURE_GAP_SECONDS),
-):
-    if type(value) is not int or value <= 0:
-        log(f"[-] Error: '{key}' must be a positive integer.")
-        sys.exit(1)
-if type(DAILY_SHUTDOWN_ENABLED) is not bool:
-    log("[-] Error: 'daily_shutdown_enabled' must be a boolean.")
-    sys.exit(1)
-if not isinstance(DAILY_SHUTDOWN_TIME, str):
-    log("[-] Error: 'daily_shutdown_time' must be a string in HH:MM format.")
-    sys.exit(1)
-try:
-    parsed_shutdown_time = datetime.strptime(DAILY_SHUTDOWN_TIME, "%H:%M")
-except ValueError:
-    log("[-] Error: 'daily_shutdown_time' must be a valid time in HH:MM format.")
-    sys.exit(1)
-if parsed_shutdown_time.strftime("%H:%M") != DAILY_SHUTDOWN_TIME:
-    log("[-] Error: 'daily_shutdown_time' must be in HH:MM format.")
-    sys.exit(1)
-
-from playwright.async_api import async_playwright
 
 def get_current_hourly_dir(stream_name):
     """Create and return today's output directory as BASE_OUTPUT_DIR/DDMMYY/stream_name."""
@@ -440,6 +346,8 @@ async def await_unless_paused(operation, stream_name, parsed_pauses):
 
 async def capture_m3u8_for_stream(stream_name, page_url, parsed_pauses):
     """Discover one stream M3U8 URL through CDP and close only its isolated browser context."""
+    from playwright.async_api import async_playwright
+
     captured_m3u8 = []
     browser = None
     context = None
@@ -552,7 +460,7 @@ async def stop_ffmpeg_recording(stream_name, process, log_task, reason):
         try:
             await asyncio.to_thread(process.wait, timeout=3)
         except subprocess.TimeoutExpired:
-            log(f"FFmpeg did not stop gracefully; forcing it to exit.", stream=stream_name)
+            log("FFmpeg did not stop gracefully; forcing it to exit.", stream=stream_name)
             try:
                 process.kill()
             except ProcessLookupError:
@@ -987,6 +895,48 @@ async def stop_workers_at_configured_time(worker_tasks, capture_coordinator):
 
 async def main():
     """Parse CLI options, initialize shared services, run workers, and perform final cleanup."""
+    global CDP_URL
+    global BASE_OUTPUT_DIR
+    global SEGMENT_TIME
+    global CAPTURE_INTERVAL_MINUTES
+    global CAPTURE_RETRIES
+    global CAPTURE_RETRY_DELAY_SECONDS
+    global PAGE_NAVIGATION_TIMEOUT_MS
+    global PLAY_BUTTON_TIMEOUT_MS
+    global STATUS_REFRESH_SECONDS
+    global URL_REFRESH_INTERVAL_HOURS
+    global URL_CAPTURE_GAP_SECONDS
+    global DAILY_SHUTDOWN_ENABLED
+    global DAILY_SHUTDOWN_TIME
+    global AUDIO_BITRATE
+    global LOG_LEVEL
+    global CAPTURE_TIMEOUT
+    global STREAMS
+
+    try:
+        config = load_config(CONFIG_FILE)
+    except ConfigurationError as error:
+        log(f"[-] Error: {error} Exiting...")
+        raise SystemExit(1) from error
+
+    CDP_URL = config["cdp_url"]
+    BASE_OUTPUT_DIR = config["output_dir"]
+    SEGMENT_TIME = str(config["segment_time_seconds"])
+    CAPTURE_INTERVAL_MINUTES = config["capture_interval_minutes"]
+    CAPTURE_RETRIES = config["capture_retries"]
+    CAPTURE_RETRY_DELAY_SECONDS = config["capture_retry_delay_seconds"]
+    PAGE_NAVIGATION_TIMEOUT_MS = config["page_navigation_timeout_ms"]
+    PLAY_BUTTON_TIMEOUT_MS = config["play_button_timeout_ms"]
+    STATUS_REFRESH_SECONDS = config["status_refresh_seconds"]
+    URL_REFRESH_INTERVAL_HOURS = config["url_refresh_interval_hours"]
+    URL_CAPTURE_GAP_SECONDS = config["url_capture_gap_seconds"]
+    DAILY_SHUTDOWN_ENABLED = config["daily_shutdown_enabled"]
+    DAILY_SHUTDOWN_TIME = config["daily_shutdown_time"]
+    AUDIO_BITRATE = config["audio_bitrate"]
+    LOG_LEVEL = config["loglevel"]
+    CAPTURE_TIMEOUT = config["capture_timeout"]
+    STREAMS = config["streams"]
+
     parser = argparse.ArgumentParser(description="Capture and record configured radio streams.")
     startup_options = parser.add_mutually_exclusive_group()
     startup_options.add_argument(
@@ -1112,7 +1062,17 @@ async def main():
 
 
 if __name__ == "__main__":
+    instance_lock = get_inherited_instance_lock()
     try:
+        if instance_lock is None:
+            try:
+                instance_lock = acquire_instance_lock()
+            except BlockingIOError:
+                log("[-] Error: Another scraper instance is already running.")
+                raise SystemExit(1)
         asyncio.run(main())
     except KeyboardInterrupt:
         log("\n[!] Application interrupted by user (Ctrl+C). Exiting...")
+    finally:
+        if instance_lock:
+            instance_lock.close()

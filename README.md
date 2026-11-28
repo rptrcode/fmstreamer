@@ -70,14 +70,37 @@ aligned to local clock boundaries.
 - A station page with a visible player control matching `#play_pause_button`
   that causes an `.m3u8` request when clicked.
 
-Install the Python dependency in the environment used to run the scraper:
+Install the scraper dependencies in the environment used to run the scraper:
 
 ```bash
-python -m pip install playwright
+python -m pip install -r requirements.txt
 ```
 
 Configure Chromium's CDP endpoint and make sure it is reachable before
 starting the scraper.
+
+## Development checks
+
+GitHub Actions runs compilation, example-configuration validation, lint checks,
+and tests on pushes to `main` and on pull requests. The test suite uses the
+example configuration and mocked or pure-Python checks; it does not connect to
+a live station, CDP browser, or FFmpeg process.
+
+To run the same checks locally, install the development dependencies and run:
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements-dev.txt
+.venv/bin/python -m compileall -q fmscraper.py settings.py instance_lock.py scripts tests
+.venv/bin/python -c "from settings import load_config; load_config('config.example.json')"
+.venv/bin/ruff check .
+.venv/bin/pytest -q
+```
+
+The `.venv` folder is local and ignored by Git. Reuse it for later checks; after
+changing dependencies, run `.venv/bin/python -m pip install -r
+requirements-dev.txt` again. GitHub Actions creates a fresh environment for
+each run and uses pip caching to reduce download time.
 
 ## Configuration setup
 
@@ -230,6 +253,7 @@ your local `config.json` take effect at startup.
 | `loglevel` | FFmpeg log level. |
 | `daily_shutdown_enabled` | Whether to stop all workers at `daily_shutdown_time`. |
 | `daily_shutdown_time` | Local daily shutdown time in 24-hour `HH:MM` format. |
+| `watchdog_enabled` | Whether the optional hourly host cron check should start the scraper if it is stopped. Defaults to `false`; when disabled, the check exits without output. |
 | `streams` | Stream definitions. Each entry requires `name` and `page_url`; `pause_time` is optional. |
 
 `capture_interval_minutes` must divide 60, and `segment_time_seconds` must be
@@ -292,8 +316,60 @@ is documented in [ENHANCEMENTS.md](./ENHANCEMENTS.md).
 Press Ctrl+C to stop the application cleanly. Avoid Ctrl+Z: on Unix-like
 systems it suspends the process rather than shutting it down, so stream workers
 and FFmpeg may not be cleaned up until the process is resumed and stopped.
+The scraper closes its instance-lock handle during a normal Ctrl+C shutdown.
+If the terminal closes or the process is forcibly terminated, cleanup may not
+run, but the operating system releases the lock as soon as the scraper process
+exits. The `.scraper.lock` file itself can remain on disk; only an active
+process lock prevents another scraper from starting. If the process is
+suspended with Ctrl+Z, it still holds the lock until it is resumed and exits.
 FFmpeg is started with terminal input disabled. If `daily_shutdown_enabled` is
 true, workers are also stopped at `daily_shutdown_time` using the machine's
 local clock. An external system scheduler (such as cron or systemd) can be
 used to start the scraper; startup scheduling is not managed by the
 application.
+
+### Optional hourly cron watchdog
+
+The watchdog is a host-side cron job, not a GitHub Actions workflow. It checks
+whether this project's `fmscraper.py` process is running and starts it if it is
+not. Starting the scraper also starts its configured stream recording workers.
+The scraper and watchdog use the same `.scraper.lock` file. A manual scraper
+start holds this lock for its lifetime, so a cron check will see it is running.
+When cron starts the scraper, it passes the held lock to the child process
+before exiting. A second manual or cron start cannot take the lock and will not
+start another scraper. The operating system releases the lock when the scraper
+exits; the ignored lock file may remain on disk and does not mean the scraper
+is still running.
+
+Set this in your local `config.json` to enable it:
+
+```json
+"watchdog_enabled": true
+```
+
+The setting defaults to `false`. When it is false, the checker exits silently
+without creating files or starting processes.
+
+Set up the project virtual environment and install the scraper dependencies:
+
+```bash
+cd /absolute/path/to/fmstreamer
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+cp config.example.json config.json
+```
+
+Set `watchdog_enabled` in `config.json`, then add an hourly cron entry using
+the absolute paths for your checkout:
+
+```cron
+0 * * * * /absolute/path/to/fmstreamer/.venv/bin/python /absolute/path/to/fmstreamer/scripts/check_scraper.py
+```
+
+Edit the cron schedule with `crontab -e`. The checker reads `config.json` from
+the project directory, even when cron runs with a different working directory.
+When enabled, watchdog messages and scraper output are appended to
+`<output_dir>/watchdog.log`. Since this runs hourly, a stopped scraper may take
+up to an hour to be restarted. The watchdog checks whether the scraper process
+exists; it does not detect a hung process that is still alive. This checker
+uses Linux `pgrep` and `flock`.
