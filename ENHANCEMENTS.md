@@ -1,27 +1,30 @@
 # Enhancement roadmap
 
-This document lists proposed enhancements; none of these items are implemented
-yet. Each item includes a brief implementation direction based on the current
-design: JSON configuration, one asynchronous worker per stream, Playwright/CDP
-URL capture, FFmpeg subprocess recording, and date/stream-based output folders.
+This roadmap lists possible improvements. Nothing here is implemented yet.
+Start with the recommendations below; the expandable lists contain the full
+backlog, grouped by difficulty and topic.
 
-Difficulty estimates assume one experienced developer and include integration
-with the current code, but not extended production operation or support:
+## Recommended starting points
 
-- **Easy:** a contained change, generally a few days.
-- **Medium:** several days to roughly two weeks, including tests.
-- **Hard:** multiple components or significant operational work, typically
-  several weeks.
-- **Very hard:** substantial research, data, or model evaluation in addition
-  to engineering.
+1. **Make recording more reliable.** Add focused tests, retry handling, and
+   detection for recordings that stop unexpectedly.
+2. **Make problems easier to spot.** Improve status, logs, and alerts before
+   adding a dashboard or remote controls.
+3. **Protect recordings.** Monitor disk space and validate completed audio;
+   quarantine questionable files instead of deleting them automatically.
+4. **Build a searchable archive.** Save basic station, time, and file details
+   before adding a web player or cloud uploads.
+5. **Experiment with audio analysis.** Use Google Colab and sample recordings
+   to test silence, noise, and content labels before integrating a model.
+6. **Add program schedules in stages.** First import schedules and label
+   recordings; split audio only after boundaries and overruns are handled.
+7. **Keep original recordings.** Treat automatic quality checks and tags as
+   suggestions until they have been reviewed.
 
-Google Colab is useful for short-lived experiments on uploaded or sample audio,
-especially signal analysis, classification, transcription, and boundary
-detection. It is not a suitable runtime for this always-on scraper, browser/CDP
-service, persistent recording, secret-bearing production workloads, or
-continuous archive processing. Colab-marked items below are candidates for
-prototyping there; their production implementation still belongs in the
-application or a separate service.
+These are suggested starting points, not a required order. Difficulty is an
+estimate: Easy, Medium, Hard, or Very hard. Colab notes identify ideas that can
+be prototyped on sample audio; Colab is not intended to run the always-on
+scraper or handle production recordings.
 
 <details>
 <summary><strong>Easy</strong> (21 ideas)</summary>
@@ -29,159 +32,203 @@ application or a separate service.
 <details>
 <summary>Reliability and recovery (4)</summary>
 
-#### [ ] Exponential-backoff retries with jitter
+#### [ ] Space out repeated retries
 
-**Approach:** Replace the fixed retry delay with a capped backoff calculation
-in the worker and keep the shared URL-capture coordinator as the final gate.
+**Implementation approach:** In `record_stream_worker()`, replace the fixed retry delay
+  with capped exponential backoff and random jitter. Reset
+  the retry counter after a successful URL capture, and show
+  the next retry time in stream status.
 
-#### [ ] Clean up stale browser contexts
+#### [ ] Close browser tabs after capture
 
-**Approach:** Keep capture cleanup in `finally` blocks, add bounded close
-timeouts, and record cleanup failures without masking the original capture
-error.
+**Implementation approach:** Keep page and context cleanup in `finally` blocks in
+  `capture_m3u8_for_stream()`. Add bounded close timeouts and
+  log cleanup failures separately so they do not hide the
+  original capture result.
 
-#### [ ] Direct stream URL fallback
+#### [ ] Allow a backup stream URL
 
-**Approach:** Add an optional direct URL to stream configuration and try it
-through the same FFmpeg start/recovery code after configured browser capture
-fails.
+**Implementation approach:** Add an optional direct media URL to each stream entry and
+  validate it at startup. When page capture fails, try the
+  configured fallback through the existing FFmpeg launch and
+  restart path, while indicating which source is active.
 
-#### [ ] Prevent overlapping scraper instances
+#### [ ] Prevent multiple scraper copies running
 
-**Approach:** Acquire a process lock before starting workers; report the
-existing instance clearly and release the lock during normal shutdown.
+**Implementation approach:** Acquire a process lock before checking FFmpeg or starting
+  workers, and release it in `main()` cleanup. Report a clear
+  error if another scraper owns the lock; avoid relying on a
+  PID file alone because stale files can remain after a
+  crash.
 
 </details>
 
 <details>
 <summary>Recording quality and media management (1)</summary>
 
-#### [ ] Configurable filename templates
+#### [ ] Choose recording file names
 
-**Approach:** Replace the fixed `strftime` output pattern with a validated
-template, while retaining collision checks before FFmpeg starts.
+**Implementation approach:** Add a validated filename template with known fields such as
+  stream name, date, and time. Use it when constructing
+  FFmpeg output paths, sanitize stream-derived path
+  components, and retain the existing collision check.
 
 </details>
 
 <details>
 <summary>URL discovery and stream configuration (3)</summary>
 
-#### [ ] Configure the player selector per stream
+#### [ ] Choose the play button for each station
 
-**Approach:** Add a selector field to each `streams` entry and pass it to
-`capture_m3u8_for_stream()` instead of hard-coding `#play_pause_button`.
+**Implementation approach:** Add a `play_button_selector` option to each stream
+  configuration and pass it into `capture_m3u8_for_stream()`.
+  Keep the current selector as the default so existing config
+  files continue to work.
 
-#### [ ] Support CSS and XPath player selectors
+#### [ ] Support different ways to find player buttons
 
-**Approach:** Add a selector type alongside the configured selector and use the
-appropriate Playwright locator method during capture.
+**Implementation approach:** Allow a selector strategy such as CSS or XPath alongside
+  the selector value. Build the appropriate Playwright
+  locator in the capture function and test invalid selectors
+  and timeouts with mocked pages.
 
-#### [ ] Validate captured URL hosts
+#### [ ] Check captured stream URLs are trusted
 
-**Approach:** Parse each captured URL and compare its scheme and hostname
-against per-stream allowlists before returning it to FFmpeg.
+**Implementation approach:** Add per-stream allowed schemes and hostnames, then parse
+  each observed request URL before accepting it. Reject
+  unexpected hosts with a lifecycle event that omits signed
+  query strings and credentials.
 
 </details>
 
 <details>
 <summary>Scheduling and pause behavior (2)</summary>
 
-#### [ ] Pre-pause and post-pause buffers
+#### [ ] Add a buffer around scheduled pauses
 
-**Approach:** Add configurable offsets around pause boundaries and expose the
-effective stop/resume times in the status table.
+**Implementation approach:** Add configurable minutes before and after each pause
+  boundary. Calculate the effective stop and resume times in
+  the pause helpers, and display them in status so the buffer
+  behavior is predictable.
 
-#### [ ] Machine-readable status
+#### [ ] Export stream status for other tools
 
-**Approach:** Serialize existing `STREAM_STATUS` fields to JSON on request or
-through a local status endpoint, keeping console output as-is.
+**Implementation approach:** Serialize `STREAM_STATUS` into a stable JSON shape
+  containing stream state, process PID, next action, and
+  reason. Initially write it to a configurable local status
+  file atomically; an HTTP endpoint can be added later
+  without changing the schema.
 
 </details>
 
 <details>
 <summary>Operations and observability (1)</summary>
 
-#### [ ] Log rotation and retention
+#### [ ] Rotate and clean up old logs
 
-**Approach:** Configure Python logging handlers for application logs and
-separately rotate FFmpeg stderr output by file size or date.
+**Implementation approach:** Replace ad-hoc file logging with Python rotating handlers
+  for application logs, and direct FFmpeg output to a managed
+  log sink. Configure maximum size and retained backups,
+  while preserving console status output.
 
 </details>
 
 <details>
 <summary>Configuration and deployment (2)</summary>
 
-#### [ ] YAML and TOML configuration
+#### [ ] Allow YAML or TOML settings files
 
-**Approach:** Add optional parsers that normalize into the same validated
-settings structure as JSON.
+**Implementation approach:** Move parsing behind a config-loading function that chooses
+  JSON, YAML, or TOML by extension. Normalize every format
+  into the same validated settings object, and keep JSON as
+  the default to avoid breaking current deployments.
 
-#### [ ] systemd service and timer examples
+#### [ ] Add Linux service and timer examples
 
-**Approach:** Provide unit files that run the existing CLI with a working
-directory, restart policy, and optional systemd timer for scheduled starts.
+**Implementation approach:** Provide systemd unit and timer examples that set the
+  working directory, user, environment, restart policy, and
+  paths to config and recordings. Document how daily shutdown
+  interacts with systemd restarts.
 
 </details>
 
 <details>
 <summary>Archive, playback, and integrations (1)</summary>
 
-#### [ ] Stream tags and station groups
+#### [ ] Group stations and add labels
 
-**Approach:** Add optional tags and group fields to stream config and persist
-them with each archive index entry.
+**Implementation approach:** Allow optional group and tag fields in each stream entry.
+  Include them in status output and later archive metadata,
+  validating that labels are strings and do not affect output
+  paths unless explicitly configured.
 
 </details>
 
 <details>
 <summary>Content intelligence and program-aware archiving (3)</summary>
 
-#### [ ] Configure useful-content thresholds
+#### [ ] Set rules for what counts as useful audio
 
-**Google Colab:** Good for tuning candidate thresholds against labeled sample recordings.
+**Colab prototype:** Good for tuning candidate thresholds against labeled sample
+  recordings.
 
-**Approach:** Store per-stream thresholds in config and evaluate classifier
-results to produce a review flag, not an irreversible deletion decision.
+**Implementation approach:** Add per-stream thresholds for measures such as silence
+  ratio, average level, clipping, and detected speech/music.
+  Apply rules only after a segment closes and mark results
+  for review rather than deleting audio automatically.
 
-#### [ ] Quarantine low-quality recordings safely
+#### [ ] Review or quarantine poor-quality recordings
 
-**Approach:** Move flagged files to a quarantine directory after analysis,
-retain originals for a configurable period, and never auto-delete by default.
+**Implementation approach:** Create a quarantine folder and a metadata record explaining
+  why a segment was flagged. Move only completed files,
+  retain them for a configured period, and provide a
+  restore/review command before any cleanup is allowed.
 
-#### [ ] Configure analysis privacy and retention
+#### [ ] Control how analysis data is stored
 
-**Approach:** Make analysis opt-in, prefer local processing, and configure
-separate retention policies for audio, transcripts, and derived metadata.
+**Implementation approach:** Add opt-in settings for local analysis, transcript storage,
+  and retention periods for derived data. Keep these settings
+  separate from audio retention and make the default avoid
+  sending recordings to external services.
 
 </details>
 
 <details>
 <summary>Security and privacy (3)</summary>
 
-#### [ ] Redact secrets from logs
+#### [ ] Hide passwords and private URLs in logs
 
-**Approach:** Centralize URL and header sanitization in logging helpers and
-avoid logging raw config, authorization headers, or signed query strings.
+**Implementation approach:** Add a shared redaction helper for URLs, query strings,
+  headers, and config values, and use it in browser and
+  FFmpeg lifecycle logging. Add tests with signed URLs and
+  credentials to ensure sensitive values never appear.
 
-#### [ ] Run with least OS privileges
+#### [ ] Run with only the permissions needed
 
-**Approach:** Document a dedicated service account and configure deployments so
-recordings, browser access, and process control use only required permissions.
+**Implementation approach:** Document a dedicated service account and restrict
+  read/write access to the config, output, and log
+  directories. Ensure deployment instructions do not require
+  running the scraper as an administrator or root.
 
-#### [ ] Document content rights and retention
+#### [ ] Document recording rights and retention
 
-**Approach:** Add deployment guidance covering authorization, local laws,
-privacy, access control, and retention obligations for captured audio.
+**Implementation approach:** Add a concise operations section describing permission to
+  record, applicable privacy and copyright rules, access
+  control, and retention choices. Make clear that operators
+  are responsible for confirming rights in their
+  jurisdiction.
 
 </details>
 
 <details>
 <summary>Testing and maintainability (1)</summary>
 
-#### [ ] Continuous integration checks
+#### [ ] Run automatic checks when code changes
 
-**Approach:** Add CI jobs for compilation, unit tests, lint/format checks, and
-validation of `config.example.json`.
+**Implementation approach:** Add a CI workflow that compiles Python, runs unit tests and
+  linting, and validates `config.example.json`. Keep tests
+  independent of live stations, CDP endpoints, and FFmpeg
+  availability where possible.
 
 </details>
 
@@ -193,272 +240,490 @@ validation of `config.example.json`.
 <details>
 <summary>Reliability and recovery (5)</summary>
 
-#### [ ] Per-stream health checks
+#### [ ] Show the health of each station
 
-**Approach:** Extend `record_stream_worker()` to track capture, FFmpeg, and
-output-file activity separately, then expose each health state in
-`STREAM_STATUS`.
+**Build it in steps:** Track URL capture, FFmpeg, and file-writing status separately. Update these values when workers start, fail, pause, or recover. Show the states and last error in the status table.
 
-#### [ ] Known-good URL fallback
 
-**Approach:** Track the last successful URL and its age per worker; only retry
-it under an explicit expiry policy, and report fallback use in lifecycle logs.
+**Implementation approach:** Extend each `STREAM_STATUS` entry with separate capture,
+  recorder, and output-progress states. Update them at
+  existing lifecycle transitions and show the latest
+  successful capture and last error in the status table.
 
-#### [ ] Stalled FFmpeg detection
+#### [ ] Temporarily reuse the last working URL
 
-**Approach:** Track the active segment's size and modification time; if it stops
-growing past a configured timeout, restart FFmpeg through the existing recovery
-path.
+**Build it in steps:** Save the last URL that worked and when it was captured. After a failed refresh, reuse it only if it is still within a configured age limit. Show clearly when the fallback is in use.
 
-#### [ ] Validate completed audio segments
 
-**Approach:** Add a post-segment check for minimum size and use FFprobe or a
-short FFmpeg validation pass before marking a file complete.
+**Implementation approach:** Store the last successful URL and capture time in each
+  worker. If a refresh fails, reuse it only when it is below
+  a configurable age limit, and log/status-mark the fallback
+  so operators know it may expire.
 
-#### [ ] Expand browser-operation retries and timeouts
+#### [ ] Detect when a recording stops growing
 
-**Approach:** Centralize CDP, navigation, player wait, and request-capture
-timeouts in config, then route retries through a shared capture policy.
+**Build it in steps:** Check the current output file size every few seconds. If the size does not change for a configured time, stop that FFmpeg process. Capture a fresh URL and restart, then report the restart reason.
+
+
+**Implementation approach:** Track the active output file size and last-growth time for
+  each FFmpeg process. If it stays unchanged beyond a
+  configured threshold, stop the process using the existing
+  cleanup helper and schedule a fresh capture/restart.
+
+#### [ ] Check finished audio files
+
+**Build it in steps:** After FFmpeg closes a segment, check that the file exists and is not empty. Use FFprobe to confirm it can be read. Mark bad files as failed and keep them for later inspection.
+
+
+**Implementation approach:** After FFmpeg closes a segment, verify that it exists,
+  exceeds a minimum size, and can be probed by FFprobe. Mark
+  failed files as incomplete and report the result rather
+  than treating every process exit as a valid recording.
+
+#### [ ] Make browser capture more reliable
+
+**Build it in steps:** Put browser timeouts in one place in the config. Retry only temporary failures, with a limit on attempts. Keep pause and shutdown cancellation working, and report which capture step failed.
+
+
+**Implementation approach:** Centralize CDP connection, navigation, button, and M3U8
+  wait timeouts, then add a small bounded retry policy for
+  transient failures. Keep pause cancellation responsive and
+  report each failure stage distinctly.
 
 </details>
 
 <details>
 <summary>Recording quality and media management (7)</summary>
 
-#### [ ] Configurable output formats and codecs
+#### [ ] Choose the recording format and quality
 
-**Approach:** Move the fixed MP3 codec and extension from
-`start_ffmpeg_recording()` into validated global or per-stream settings.
+**Build it in steps:** Add a small list of supported format choices to the config. Build the matching FFmpeg arguments for each choice. Reject unsupported settings at startup and test that each choice creates a playable file.
 
-#### [ ] Lossless or source-copy recording
 
-**Approach:** Add a recording mode that selects FFmpeg codec-copy or lossless
-arguments only when the captured source supports them.
+**Implementation approach:** Move the fixed codec, extension, bitrate, and container
+  arguments into validated global or per-stream settings.
+  Build FFmpeg arguments from supported format profiles and
+  reject incompatible combinations before starting workers.
 
-#### [ ] ID3 metadata
+#### [ ] Keep the original audio quality when possible
 
-**Approach:** Pass station and timestamp metadata to FFmpeg where supported, or
-write tags in a post-processing step once each segment closes.
+**Build it in steps:** Add a mode that copies the incoming audio without converting it. Check whether the source can be saved in the selected file type. If not, report the problem or use a configured conversion mode.
 
-#### [ ] Audio normalization, silence, and volume analysis
 
-**Google Colab:** Good for experimenting with audio features and thresholds on sample clips.
+**Implementation approach:** Add a source-copy mode using FFmpeg stream copy when the
+  input codec and target container permit it. Probe the input
+  where possible, fall back only by explicit policy, and
+  document that copy mode may not produce MP3 output.
 
-**Approach:** Run optional FFmpeg filters or an analysis pass after segment
-completion and save the measured levels alongside the file.
+#### [ ] Add station and time details to audio files
 
-#### [ ] Recording retention policies
+**Build it in steps:** Choose the station name and recording time as metadata fields. Add them when FFmpeg creates each file or tag the file after it closes. Check the saved tags with FFprobe.
 
-**Approach:** Add a separate scheduled cleanup task that applies configured
-age, size, or per-stream limits only to recognized completed recordings.
 
-#### [ ] Disk-space monitoring
+**Implementation approach:** Pass station and timestamp metadata to FFmpeg when writing
+  a segment, or run a post-segment tagging step for fields
+  FFmpeg cannot set reliably. Sanitize metadata values and
+  test tags with a media probe.
 
-**Approach:** Check free space before and during recording; set a visible
-low-space state and pause or stop workers according to an explicit threshold.
+#### [ ] Check volume, silence, and audio levels
 
-#### [ ] Concatenate segments or create archives
+**Build it in steps:** Run an analysis after each segment is complete. Save level, silence, clipping, and dropout results next to the file. Try the checks on sample recordings first, then choose thresholds for warnings.
 
-**Approach:** Add an on-demand or scheduled archive command using FFmpeg
-concat-demuxer inputs, leaving original segments unchanged.
+
+**Colab prototype:** Good for experimenting with audio features and thresholds on sample
+  clips.
+
+**Implementation approach:** Run an optional FFmpeg analysis pass after segment
+  completion to measure loudness, silence, clipping, and
+  level variation. Save the measurements in sidecar metadata
+  and tune thresholds with representative sample audio before
+  using them to flag files.
+
+#### [ ] Automatically manage old recordings
+
+**Build it in steps:** Add rules for how long to keep files or how much space each station can use. First provide a report-only mode showing what would be removed. Delete only old, completed recordings after the user enables cleanup.
+
+
+**Implementation approach:** Add a separate cleanup task with per-stream age and size
+  limits. Only consider files matching the scraper’s known
+  naming/layout and not currently being written; support
+  dry-run reporting before deletion.
+
+#### [ ] Warn when recording space is low
+
+**Build it in steps:** Check free disk space before recording and while it runs. Show a warning at one limit and stop safely at a lower limit. Resume only after space is available and report the change.
+
+
+**Implementation approach:** Check free space before launching FFmpeg and periodically
+  while workers are active. Add a configurable warning/stop
+  threshold, report it in status, and use a defined recovery
+  rule when space becomes available.
+
+#### [ ] Join segments or create archives
+
+**Build it in steps:** Add a separate command that finds completed segments for a station and time range. Join them with FFmpeg into a new file. Keep the original segments and check the new file before reporting success.
+
+
+**Implementation approach:** Add an offline command that reads completed segments in
+  timestamp order and uses FFmpeg concat or packaging. Keep
+  source segments unchanged, validate generated output, and
+  write archives to a separate destination.
 
 </details>
 
 <details>
 <summary>URL discovery and stream configuration (4)</summary>
 
-#### [ ] Fallback selectors and page URLs
+#### [ ] Try backup page addresses and player buttons
 
-**Approach:** Allow ordered selector and URL lists in stream configuration and
-try each with the existing timeouts before reporting capture failure.
+**Build it in steps:** Allow a list of page addresses and button selectors for each station. Try them one by one using the current timeout. Stop at the first successful URL capture and summarize which attempts failed.
 
-#### [ ] Capture availability windows
 
-**Approach:** Extend pause-window parsing with allowed windows and make the
-worker wait for a valid window before requesting a URL.
+**Implementation approach:** Allow ordered lists of page URLs and player selectors per
+  stream. Try each candidate with the configured timeout,
+  stop when a valid M3U8 URL is found, and include the failed
+  candidate index in logs without leaking sensitive URLs.
 
-#### [ ] Validate and report configuration changes
+#### [ ] Set times when URL capture is allowed
 
-**Approach:** Validate each stream into a normalized internal structure at
-startup and log which supported settings are active without exposing secrets.
+**Build it in steps:** Add allowed time ranges to stream settings. Before browser capture, check whether the current time is inside a range. If not, wait until the next allowed time and show that time in status.
 
-#### [ ] Environment and CLI configuration overrides
 
-**Approach:** Define one precedence order—defaults, JSON, environment, CLI—and
-resolve it before creating worker tasks.
+**Implementation approach:** Add allowed capture windows using the same time parsing and
+  timezone rules as pause windows. Have the coordinator defer
+  capture until a window opens, while workers continue
+  detecting FFmpeg exits.
+
+#### [ ] Check settings and report what is enabled
+
+**Build it in steps:** Load and validate all settings before starting workers. Print a short summary of active options and stream names. Hide passwords and private URL parts, and explain invalid fields clearly.
+
+
+**Implementation approach:** Parse configuration into a normalized structure, validate
+  types and cross-field constraints, then print a redacted
+  startup summary of active options. Include stream names and
+  feature states, but never credentials or signed URLs.
+
+#### [ ] Override settings from the command line
+
+**Build it in steps:** Choose which settings should have command-line options. Apply values in a documented order: defaults, config file, environment, then command line. Validate the final values before startup.
+
+
+**Implementation approach:** Add CLI options for commonly changed settings and define a
+  clear precedence order: defaults, config file, environment,
+  then CLI. Resolve and validate the final settings once
+  before creating tasks.
 
 </details>
 
 <details>
 <summary>Scheduling and pause behavior (1)</summary>
 
-#### [ ] Named schedule profiles
+#### [ ] Reuse schedules across stations
 
-**Approach:** Define reusable schedule objects in JSON and let streams refer to
-profile names, merging stream overrides during configuration validation.
+**Build it in steps:** Create named schedule groups in the config. Let each stream use one or more groups. Check that every group name exists and define how a stream-specific schedule combines with a shared one.
+
+
+**Implementation approach:** Add named schedule profiles to config and let stream
+  entries reference one or more profiles. Validate references
+  at startup and define whether stream-specific windows
+  replace or extend profile windows.
 
 </details>
 
 <details>
 <summary>Operations and observability (6)</summary>
 
-#### [ ] Structured JSON logs
+#### [ ] Write logs in a format other tools can read
 
-**Approach:** Replace the formatted lifecycle string with a logging formatter
-that emits timestamp, stream, event, and fields as JSON records.
+**Build it in steps:** Keep the existing human-readable logs and add an optional JSON format. Include time, stream, event, and process ID as separate fields. Check that private values are removed before writing logs.
 
-#### [ ] Prometheus metrics and health endpoint
 
-**Approach:** Export worker states and counters from the existing lifecycle
-events through a small optional local metrics server.
+**Implementation approach:** Replace string-concatenated lifecycle records with
+  structured logging fields for event, stream, timestamp,
+  PID, and retry. Support JSON output as an option while
+  keeping human-readable console logs.
 
-#### [ ] Operational notifications
+#### [ ] Expose health and performance information
 
-**Approach:** Emit notifications from existing failure and lifecycle events,
-with rate limiting to avoid repeated alerts during retry loops.
+**Build it in steps:** Count successful and failed captures, FFmpeg restarts, and completed files. Make these numbers available on a local read-only endpoint. Test that the endpoint does not expose private URLs or allow control actions.
 
-#### [ ] Multiple notification providers
 
-**Approach:** Define a small notifier interface and configure email or webhook
-implementations separately from stream-worker logic.
+**Implementation approach:** Count capture outcomes, worker states, FFmpeg restarts, and
+  segment completions at existing event points. Expose them
+  through an optional local metrics endpoint with no control
+  operations.
 
-#### [ ] Run statistics
+#### [ ] Send alerts when something goes wrong
 
-**Approach:** Count capture results and recording transitions at existing
-lifecycle event sites, and periodically persist summarized totals.
+**Build it in steps:** Choose important events that need an alert, such as repeated capture failure or low disk space. Send alerts outside the stream worker so recording is not delayed. Limit repeated alerts and send a recovery notice.
 
-#### [ ] Dry-run and dependency validation
 
-**Approach:** Add a CLI mode that loads and validates configuration, checks
-required executables and CDP reachability, then exits without launching FFmpeg.
+**Implementation approach:** Connect notifications to high-value lifecycle events such
+  as repeated capture failure, unexpected FFmpeg exit, disk
+  pressure, or worker crash. Add rate limits and recovery
+  notifications to avoid alert floods.
+
+#### [ ] Choose where alerts are sent
+
+**Build it in steps:** Define one common way for the app to send an alert. Add providers such as email or a webhook one at a time. Store provider passwords outside the config file and test delivery failures.
+
+
+**Implementation approach:** Define a small notifier interface and configure one or more
+  providers such as email or webhooks. Keep delivery
+  asynchronous with bounded retries so a notification outage
+  cannot block recording.
+
+#### [ ] Track captures, restarts, and recording time
+
+**Build it in steps:** Count capture attempts, failures, restarts, and recording duration for each stream. Save summaries regularly so they survive a restart. Add a command to view totals by stream and date.
+
+
+**Implementation approach:** Aggregate counters and durations from capture and recording
+  lifecycle events. Persist periodic summaries locally so
+  totals survive restarts, and include per-stream and overall
+  views.
+
+#### [ ] Check setup without starting recordings
+
+**Build it in steps:** Add a `--dry-run` command that reads the config and checks required programs, paths, and settings. Optionally check the browser connection. Do not click the player or start FFmpeg in this mode.
+
+
+**Implementation approach:** Add a `--dry-run` mode that loads and validates config,
+  checks required binaries and output permissions, and
+  optionally tests CDP reachability. It must not click play
+  or launch FFmpeg unless a separate explicit test flag is
+  used.
 
 </details>
 
 <details>
 <summary>Configuration and deployment (3)</summary>
 
-#### [ ] Separate configuration module
+#### [ ] Move settings into a separate module
 
-**Approach:** Move config loading and validation out of module import time into
-a dedicated module that returns a typed settings object.
+**Build it in steps:** Move config reading and validation out of the main script. Return one settings object from the new module. Pass it into `main()` and workers, then test importing modules without loading a real config.
 
-#### [ ] JSON Schema validation
 
-**Approach:** Define a schema for global settings and stream entries, validate
-before startup, and report field paths with errors.
+**Implementation approach:** Move config loading and validation out of module import
+  time into a dedicated settings module. Return a typed
+  settings object and pass it into `main()` and worker
+  creation to make tests/imports safe.
 
-#### [ ] Docker and Compose deployment
+#### [ ] Give clearer errors for invalid settings
 
-**Approach:** Package Python, Playwright, Chromium connectivity, and FFmpeg in
-a container image, with config and recordings mounted as volumes.
+**Build it in steps:** Write a schema describing allowed config fields and types. Check the file against it at startup. Show the exact field and expected value in each error, and retain checks for values that must agree.
+
+
+**Implementation approach:** Define a JSON Schema for global and stream settings,
+  validate before startup, and format errors with the exact
+  config path and expected value. Keep cross-field checks,
+  such as segment interval consistency, explicit.
+
+#### [ ] Provide a Docker setup
+
+**Build it in steps:** Create an image with Python and FFmpeg, and install the needed Playwright components. Mount config and recordings as folders. Document how the container reaches the existing Chromium CDP service and verify files persist after restart.
+
+
+**Implementation approach:** Create a container image with the supported Python,
+  Playwright libraries, and FFmpeg, while connecting to
+  Chromium through a configurable CDP address. Mount config
+  and recordings as volumes and document network and
+  permissions.
 
 </details>
 
 <details>
 <summary>Archive, playback, and integrations (4)</summary>
 
-#### [ ] Searchable archive index
+#### [ ] Search recordings by station and date
 
-**Approach:** Record a metadata row when each segment completes, using SQLite
-initially to index stream, timestamps, duration, and path.
+**Build it in steps:** Create a small SQLite database that stores each completed file, station, time, size, and check result. Add a search command. On startup, compare the database with files and report missing entries.
 
-#### [ ] HLS previews
 
-**Approach:** Generate HLS playlists and preview chunks from completed segments
-as an optional post-processing job.
+**Implementation approach:** Add a SQLite archive index populated when segments close,
+  storing stream, path, start/end time, size, and validation
+  status. Provide a small search CLI first and reconcile the
+  index with files on startup.
 
-#### [ ] Remote object-storage upload
+#### [ ] Create short web-playable previews
 
-**Approach:** Add an upload queue triggered by completed-segment events, with
-retry state and configurable S3-compatible destinations.
+**Build it in steps:** After a file is complete, optionally make a smaller preview copy with FFmpeg. Store it separately and link it to the original in the archive. Keep preview creation optional and check the output.
 
-#### [ ] Network shares and podcast feeds
 
-**Approach:** Add destination adapters for file shares and generate an RSS feed
-from indexed recordings with stable item identifiers.
+**Implementation approach:** Generate optional preview renditions from completed
+  recordings using FFmpeg and store them separately from
+  originals. Add duration/size limits and record the source
+  file relationship in the archive index.
+
+#### [ ] Upload recordings to cloud storage
+
+**Build it in steps:** Add a background queue for completed recordings. Upload files to a configured cloud bucket, retry temporary failures, and compare checksums. Read credentials securely and keep them out of logs.
+
+
+**Implementation approach:** Add a completed-segment upload queue with a pluggable
+  S3-compatible backend, retry state, and checksum
+  verification. Read credentials from environment or a secret
+  provider and never include them in logs.
+
+#### [ ] Share recordings through folders or feeds
+
+**Build it in steps:** Copy completed, checked files to a configured network folder. Optionally create an RSS feed from the archive index. Use a stable ID for each file so restarting does not publish duplicates.
+
+
+**Implementation approach:** Add destination adapters for a mounted network share and an
+  RSS feed backed by the archive index. Publish only
+  validated completed files and use stable item IDs to
+  prevent duplicate feed entries.
 
 </details>
 
 <details>
 <summary>Content intelligence and program-aware archiving (6)</summary>
 
-#### [ ] Measure signal quality
+#### [ ] Measure audio quality
 
-**Google Colab:** Good for plotting levels, silence, clipping, and dropout metrics from sample audio.
+**Build it in steps:** Start with simple measurements such as volume, silence, clipping, and dropouts. Save the results with each recording. Test the measurements on known good and bad samples before using them to flag files.
 
-**Approach:** Analyze loudness, clipping, silence, and dropout indicators after
-recording, then attach quality measurements to the segment's metadata.
 
-#### [ ] Confidence scores and human review
+**Colab prototype:** Good for plotting levels, silence, clipping, and dropout metrics
+  from sample audio.
 
-**Google Colab:** Good for comparing model confidence and calibration on a small labeled dataset.
+**Implementation approach:** Analyze each completed segment for loudness, clipping,
+  silence, and dropout indicators, then store measurements
+  and quality flags in its metadata. Use Colab or local
+  sample notebooks to check metrics against known examples
+  first.
 
-**Approach:** Persist model confidence and review status with each segment, then
-provide a simple CLI or dashboard queue for accept, reject, or correct actions.
+#### [ ] Show confidence and let people review results
 
-#### [ ] Categorize content with multiple tags
+**Build it in steps:** Save each automatic result with its confidence and model name. Mark new results as waiting for review. Add a simple list where a person can accept, reject, or correct each result.
 
-**Google Colab:** Good for prototyping multi-label classifiers and evaluating tag quality.
 
-**Approach:** Store normalized tags in archive metadata and support categories
-such as health, music, news, sports, talk, and education.
+**Colab prototype:** Good for comparing model confidence and calibration on a small
+  labeled dataset.
 
-#### [ ] Import broadcast schedules
+**Implementation approach:** Store each detection with its confidence, model/version,
+  and a pending/accepted/rejected review state. Start with a
+  simple CLI report or local review page and preserve
+  reviewer corrections separately from model output.
 
-**Approach:** Implement schedule-provider adapters for EPG feeds and manual
-JSON schedules, normalized to timezone-aware program start and end times.
+#### [ ] Add labels like health, music, or news
 
-#### [ ] Search at program level
+**Build it in steps:** First let users add labels to recordings. Store who or what added each label. Later, try an audio model on sample clips and show its suggested labels separately from confirmed labels.
 
-**Google Colab:** Useful for experimenting with transcript embeddings or semantic search on sample data.
 
-**Approach:** Extend the archive index with program, tag, transcript, and source
-segment relationships so results can link back to original recordings.
+**Colab prototype:** Good for prototyping multi-label classifiers and evaluating tag
+  quality.
 
-#### [ ] Correct program metadata and boundaries
+**Implementation approach:** Add a tag list to archive records and allow manual labels
+  first; later add optional multi-label audio classification.
+  Keep model-generated tags distinct from human tags and
+  store confidence and model provenance.
 
-**Approach:** Add editable metadata and clip-boundary records while keeping the
-original recording immutable for reproducibility.
+#### [ ] Load station program schedules
+
+**Build it in steps:** Start with a simple schedule file and support one known guide format. Convert entries to a common station, program, start, and end format. Keep the source and import time so updates can be checked.
+
+
+**Implementation approach:** Add a schedule importer for a documented feed format plus a
+  simple manual JSON format. Normalize programs to
+  timezone-aware start/end times, retain the source and
+  import time, and handle updates without overwriting
+  recording history.
+
+#### [ ] Search recordings by program and topic
+
+**Build it in steps:** Link schedule entries and labels to recordings in the archive database. Add text search first. Add transcript or meaning-based search later, after privacy and transcription quality are understood.
+
+
+**Colab prototype:** Useful for experimenting with transcript embeddings or semantic
+  search on sample data.
+
+**Implementation approach:** Extend the archive index with program links, tags, and
+  optionally transcript text. Start with SQLite text search;
+  add semantic search only after transcription quality and
+  privacy choices are settled.
+
+#### [ ] Edit program names and start/end times
+
+**Build it in steps:** Store corrections separately from the original schedule. Add a command or page to change the title and boundaries. Rebuild any program clips from the original recordings so source audio stays unchanged.
+
+
+**Implementation approach:** Store editable program metadata and boundary offsets
+  separately from source audio. Provide a review command/UI
+  that saves revisions and can regenerate derived clips
+  without altering the original recording.
 
 </details>
 
 <details>
 <summary>Security and privacy (3)</summary>
 
-#### [ ] Authenticate dashboard and API access
+#### [ ] Protect the dashboard and API
 
-**Approach:** Put authentication middleware in front of optional control
-services and separate read-only status access from control permissions.
+**Build it in steps:** Keep the service local by default. Require sign-in before allowing remote access. Give read-only status and control actions different permissions, and check permission on every control request.
 
-#### [ ] Restrict CDP and navigation targets
 
-**Approach:** Validate the CDP endpoint at startup and enforce per-stream
-hostname allowlists for both page navigation and captured media URLs.
+**Implementation approach:** Require authentication for remote access, separate
+  read-only status from control endpoints, and bind locally
+  by default. Store secrets outside the repository and add
+  authorization checks for every control operation.
 
-#### [ ] Encrypt remote archives and credentials
+#### [ ] Limit which browser and stream addresses are allowed
 
-**Approach:** Use destination-provider encryption and OS-managed secret storage;
-do not implement custom cryptography in the scraper.
+**Build it in steps:** Add allowed web addresses to settings. Check the CDP address, station page, and captured media URL before using them. Reject addresses outside the list and explain which check failed.
+
+
+**Implementation approach:** Validate CDP endpoints and station page URLs against
+  configured schemes/hosts before navigation. Also validate
+  captured media URLs and reject private or unexpected
+  targets unless explicitly allowed.
+
+#### [ ] Protect stored passwords and uploaded recordings
+
+**Build it in steps:** Load passwords from the operating system or a secret manager, not from committed files. Use the cloud provider’s encryption for uploads. Document how operators protect and restore access keys.
+
+
+**Implementation approach:** Use OS secret storage or a deployment secret manager for
+  credentials, and use destination-provided encryption for
+  remote objects. Avoid custom cryptography; document key
+  handling and encrypted backup/restore.
 
 </details>
 
 <details>
 <summary>Testing and maintainability (3)</summary>
 
-#### [ ] Unit tests for scheduling and worker helpers
+#### [ ] Test schedules and stream behavior
 
-**Approach:** Extract pure pause, timing, retry, and filename decisions from the
-worker loop and test them with fixed datetimes and temporary directories.
+**Build it in steps:** Move time calculations into small functions that can be tested without running the scraper. Test normal and overnight pauses, exact boundary times, cancellation, and duplicate file names with fixed test times.
 
-#### [ ] Mocked browser-capture tests
 
-**Approach:** Inject or mock Playwright/CDP interactions to test navigation,
-button clicks, URL request detection, pauses, and cleanup without a live station.
+**Implementation approach:** Extract pause parsing, schedule matching, retries, and
+  filename decisions into deterministic helpers. Test
+  same-day and overnight windows, boundaries, cancellation,
+  and collisions using fixed times and temporary directories.
 
-#### [ ] FFmpeg process lifecycle tests
+#### [ ] Test browser capture without visiting live stations
 
-**Approach:** Use a fake executable or mocked subprocess to exercise startup,
-stderr draining, normal termination, crashes, and forced kills.
+**Build it in steps:** Replace browser calls with test objects that act like a page and browser. Test navigation, button clicks, URL detection, timeout, pause, and cleanup. Run tests without a live station or CDP service.
+
+
+**Implementation approach:** Mock Playwright page/context methods and request events to
+  cover navigation, selector handling, M3U8 discovery,
+  timeout, pause cancellation, and cleanup. Keep these tests
+  independent of a real CDP browser.
+
+#### [ ] Test recording start, stop, and failure handling
+
+**Build it in steps:** Use a fake FFmpeg program in tests. Check the command arguments, output logs, normal stop, crash, and forced stop. Confirm the worker reports failures and cleans up without real recordings.
+
+
+**Implementation approach:** Use a fake FFmpeg executable or mocked `Popen` to test
+  arguments, process exit, stderr draining, graceful
+  termination, forced kill, and worker recovery without
+  recording a real station.
 
 </details>
 
@@ -470,181 +735,302 @@ stderr draining, normal termination, crashes, and forced kills.
 <details>
 <summary>Reliability and recovery (1)</summary>
 
-#### [ ] Recover after browser or FFmpeg crashes
+#### [ ] Restart after browser or recorder crashes
 
-**Approach:** Add explicit process/browser health states and bounded reconnect
-loops, reusing current worker cancellation and FFmpeg restart cleanup.
+**Build it in steps:** Track whether the browser connection and FFmpeg process are healthy. On failure, stop related work cleanly and retry with a limit and delay. Make sure shutdown cancels retries and does not start new processes.
+
+
+**Implementation approach:** Represent browser availability and FFmpeg health
+  explicitly, then add bounded reconnect/restart loops with
+  backoff. Reuse existing stop and cleanup functions and
+  ensure cancellation/shutdown always takes precedence.
 
 </details>
 
 <details>
 <summary>Recording quality and media management (2)</summary>
 
-#### [ ] Post-recording processing hooks
+#### [ ] Run optional steps after a recording finishes
 
-**Approach:** Add a bounded post-processing queue that consumes completed
-segments and runs configured trim, tag, or transcode steps outside the stream
-worker.
+**Build it in steps:** When a segment closes, put its path in a background work queue. Run tasks such as analysis or tagging from that queue. Limit the queue size and report failed tasks without interrupting live recording.
 
-#### [ ] Timezone-aware scheduling
 
-**Approach:** Add an IANA timezone per stream and use timezone-aware datetimes
-for pause windows, start times, shutdown, and segment-boundary calculations.
+**Implementation approach:** Emit a completed-segment event and send it to a bounded
+  background queue for tagging, analysis, or transcoding.
+  Track failures independently so slow post-processing cannot
+  block live stream workers.
+
+#### [ ] Use the right local time for each station
+
+**Build it in steps:** Store each station’s timezone in config. Use timezone-aware time values for pauses and schedules. Test daylight-saving clock changes and store a UTC time as well as the station’s local time.
+
+
+**Implementation approach:** Use Python `zoneinfo` and timezone-aware datetimes
+  throughout pause, start, shutdown, and segment scheduling.
+  Define behavior for daylight-saving gaps/repeats and store
+  timestamps in UTC alongside local display time.
 
 </details>
 
 <details>
 <summary>URL discovery and stream configuration (3)</summary>
 
-#### [ ] Support HLS, DASH, direct audio, and iframe players
+#### [ ] Support more player and stream types
 
-**Approach:** Introduce capture strategies selected per stream; keep the current
-M3U8 network-request listener as the default strategy.
+**Build it in steps:** Keep the current M3U8 capture as one option. Add one capture method at a time for direct URLs, DASH, or embedded players. Return the discovered media address in the same format to the recording worker.
 
-#### [ ] Cookies, headers, authorization, and browser profiles
 
-**Approach:** Add optional per-stream browser-context settings, load secrets
-from environment variables, and never print credential-bearing values.
+**Implementation approach:** Define capture strategies for the existing M3U8 request
+  method, direct URLs, DASH manifests, and iframe players.
+  Select a strategy per stream and return a normalized
+  media-source result to the recording worker.
 
-#### [ ] Stream-specific waits and JavaScript hooks
+#### [ ] Support stations that require sign-in
 
-**Approach:** Add opt-in capture settings for readiness conditions and
-allowlisted page scripts, executed within the existing isolated context.
+**Build it in steps:** Allow a browser context to load saved sign-in data or request headers from a protected file. Keep one isolated context per capture. Check that private values never appear in status or logs.
+
+
+**Implementation approach:** Configure isolated browser contexts with optional cookies
+  or storage state and headers, loaded from protected local
+  files or environment-backed secrets. Validate access
+  settings and redact them from diagnostics.
+
+#### [ ] Customize how each station page is opened
+
+**Build it in steps:** Add per-station options for when navigation is ready and which embedded player to use. Allow custom page scripts only when explicitly configured. Test each option with a mock page before using it on a live station.
+
+
+**Implementation approach:** Add per-stream navigation options such as readiness
+  condition, iframe selector, and permitted JavaScript setup.
+  Keep scripts opt-in and constrain them to the isolated page
+  context.
 
 </details>
 
 <details>
 <summary>Scheduling and pause behavior (4)</summary>
 
-#### [ ] Weekday, date-range, and holiday schedules
+#### [ ] Schedule around weekdays and holidays
 
-**Approach:** Extend pause entries with recurrence/date fields and centralize
-matching in the pause-state helper, with explicit overlap semantics.
+**Build it in steps:** Add weekdays and date exceptions to schedule entries. Put the matching rules in one testable helper. Decide and document what happens when two pause or recording periods overlap.
 
-#### [ ] Recurring start and stop schedules
 
-**Approach:** Generalize the existing daily shutdown task into schedule events
-that can start, stop, or restart selected stream workers.
+**Implementation approach:** Extend schedule entries with weekdays, date ranges, and
+  exception dates, then centralize evaluation in a tested
+  schedule helper. Define precedence for overlapping pause
+  and active windows.
 
-#### [ ] Pause priorities and manual controls
+#### [ ] Schedule regular start and stop times
 
-**Approach:** Represent pause reasons as typed state with priority, then add
-CLI or API commands that set and clear a manual pause reason.
+**Build it in steps:** Replace the single daily shutdown task with schedule events for starting and stopping streams. Send these events to the stream workers. Test missed events and ensure events do not create duplicate recordings.
 
-#### [ ] Per-stream timezone offsets
 
-**Approach:** Use timezone-aware schedule parsing per stream and display both
-the local stream time and host time in status output.
+**Implementation approach:** Replace the single-purpose daily shutdown coroutine with a
+  scheduler that emits start/stop events for selected
+  streams. Keep worker tasks long-lived and apply events
+  through their command queues.
+
+#### [ ] Add manual pause and resume controls
+
+**Build it in steps:** Add a manual pause state for each stream. Let a local command or protected API set and clear it. Show whether the pause is manual or scheduled and make resume behavior explicit.
+
+
+**Implementation approach:** Add a per-stream manual pause state checked by the worker
+  alongside configured pauses. Expose commands through a
+  local CLI or authenticated API and report who/what changed
+  the state.
+
+#### [ ] Use a separate timezone for each station
+
+**Build it in steps:** Read a timezone name for each station and use it to calculate that station’s schedule. Show the station’s local next action in status. Test different timezones and daylight-saving changes.
+
+
+**Implementation approach:** Add an IANA timezone field to stream config and calculate
+  its pauses and schedules in that timezone. Show the
+  stream-local next action and host-local time in status
+  output.
 
 </details>
 
 <details>
 <summary>Operations and observability (3)</summary>
 
-#### [ ] Live status dashboard
+#### [ ] Show live stream status in a dashboard
 
-**Approach:** Build a separate UI that reads the machine-readable status API
-and displays worker state, schedules, recent events, and controls.
+**Build it in steps:** First expose the existing status data through a read-only local endpoint. Build a simple page that refreshes it and shows each stream, recorder, next action, and last error. Add controls only as a separate step.
 
-#### [ ] REST control and archive API
 
-**Approach:** Add an optional local service layer that communicates with worker
-tasks through an asyncio command queue rather than changing worker state
-directly.
+**Implementation approach:** Expose a read-only status API from the application and
+  build a separate UI that polls or subscribes to it. Show
+  capture state, FFmpeg PID, next action, last error, and
+  recent lifecycle events.
 
-#### [ ] Operator commands
+#### [ ] Add an API for controls and recordings
 
-**Approach:** Add a command queue for pause, resume, restart, and capture-now
-requests; have each worker apply commands at safe loop boundaries.
+**Build it in steps:** Add separate API routes for status, stream commands, and archive search. Send commands to workers through queues rather than changing them directly. Require sign-in for controls and test invalid requests.
+
+
+**Implementation approach:** Add an optional local web service with separate status,
+  control, and archive routes. Route commands through asyncio
+  queues to workers, validate inputs, and protect control
+  endpoints with authentication.
+
+#### [ ] Control streams while the scraper is running
+
+**Build it in steps:** Give each worker a command queue. Add pause, resume, recapture, and restart commands. Apply commands between normal worker steps and return a clear result to the caller.
+
+
+**Implementation approach:** Create an asyncio command queue per worker for pause,
+  resume, recapture, and restart requests. Process commands
+  at safe loop boundaries and return an explicit success or
+  failure response to the caller.
 
 </details>
 
 <details>
 <summary>Configuration and deployment (4)</summary>
 
-#### [ ] Hot reload
+#### [ ] Apply settings changes without restarting
 
-**Approach:** Watch the config file, validate a replacement before applying it,
-then update worker schedules and restart only streams whose relevant settings
-changed.
+**Build it in steps:** Watch for config file changes. Validate the new file before applying it. Compare old and new settings, update only affected workers, and keep the old settings if the update fails.
 
-#### [ ] Windows and macOS process support
 
-**Approach:** Replace the Linux-only `pgrep` check with platform-aware process
-discovery and test termination semantics on each supported OS.
+**Implementation approach:** Watch the config file, parse and validate a complete
+  replacement before applying it, then diff stream settings.
+  Update schedules in place and restart only affected
+  workers, rolling back if application fails.
 
-#### [ ] Resource limits and concurrency tuning
+#### [ ] Support running on Windows and macOS
 
-**Approach:** Add configurable limits for simultaneous captures and active
-recordings, building on the current serialized capture coordinator.
+**Build it in steps:** List the operating-system-specific process actions used by the app. Put them behind a small common interface. Test process discovery and shutdown on Linux, Windows, and macOS before claiming support.
 
-#### [ ] Central configuration and secrets
 
-**Approach:** Introduce a config-provider interface and secret references;
-resolve secrets at startup and redact them from logs and diagnostics.
+**Implementation approach:** Replace Linux-specific `pgrep` and process assumptions with
+  a small platform abstraction for process discovery and
+  termination. Add CI or documented test runs on each
+  supported operating system.
+
+#### [ ] Control how much work runs at once
+
+**Build it in steps:** Add settings for how many browser captures and recordings may run at the same time. Use async limits around those operations. Show waiting streams and test that every stream gets a turn.
+
+
+**Implementation approach:** Add configurable semaphores for browser captures and active
+  FFmpeg processes, building on `UrlCaptureCoordinator`. Show
+  queued work in status and test fairness so one stream
+  cannot starve others.
+
+#### [ ] Manage settings and passwords centrally
+
+**Build it in steps:** Define one interface for loading settings and passwords. Keep local files as the first provider, then add a managed provider. Load only needed secrets and hide them from logs and error messages.
+
+
+**Implementation approach:** Introduce a settings-provider interface that can load
+  config locally or from a managed service, with secret
+  references resolved at startup. Cache only what is needed
+  and redact provider responses from logs.
 
 </details>
 
 <details>
 <summary>Archive, playback, and integrations (2)</summary>
 
-#### [ ] Web archive player
+#### [ ] Browse and play saved recordings
 
-**Approach:** Serve indexed files through a read-only archive API and build a
-browser UI for search, playback, and download.
+**Build it in steps:** Use the archive database to list and search recordings in a read-only web page. Serve files only from the recording folder. Add access checks and test that a request cannot read other files.
 
-#### [ ] Station metadata and program-guide integrations
 
-**Approach:** Add schedule-provider adapters that normalize external station
-data into the same internal program schedule model.
+**Implementation approach:** Use the archive index to provide a read-only browser
+  interface for filtering, playback, and download. Serve only
+  files under the configured recording root and add
+  pagination and access controls.
+
+#### [ ] Connect to station guides and program listings
+
+**Build it in steps:** Choose one guide source and convert its entries to the app’s common schedule format. Save when and where each entry came from. Let an operator choose whether manual or guide data takes priority.
+
+
+**Implementation approach:** Implement schedule-provider adapters that convert external
+  guide data into a common program record. Cache imports,
+  track source/update time, and let manual schedules override
+  imported data explicitly.
 
 </details>
 
 <details>
 <summary>Content intelligence and program-aware archiving (3)</summary>
 
-#### [ ] Derive tags from schedules, metadata, or audio
+#### [ ] Create labels from schedules or audio
 
-**Google Colab:** Good for testing audio-derived tags; schedule and metadata integration belongs in the application.
+**Build it in steps:** Use schedule data for the first labels. Later, add audio model suggestions and store their confidence and source. Test models in Colab with sample clips, then run chosen models in a local background task.
 
-**Approach:** Add tag sources as separate metadata fields and merge them with
-provenance so automatic and manual labels remain distinguishable.
 
-#### [ ] Split or label recordings by program
+**Colab prototype:** Good for testing audio-derived tags; schedule and metadata
+  integration belongs in the application.
 
-**Google Colab:** Good for prototyping alignment of schedules and audio boundaries on sample recordings.
+**Implementation approach:** Combine station/program metadata and optional audio-model
+  predictions into tags with source and confidence fields.
+  Prototype audio-derived labels in Colab, then move
+  inference into a local post-processing worker.
 
-**Approach:** Preserve FFmpeg's existing short segments, then use schedule
-boundaries to create program-level indexes or concatenate exact program clips
-with program title, category, and actual timestamps.
+#### [ ] Separate recordings by scheduled program
 
-#### [ ] Handle overruns and schedule changes
+**Build it in steps:** Keep the current recordings as original source files. Match program times to those files and create a program index or a new program file. Save the exact start and end times and links to source files.
 
-**Approach:** Treat schedules as estimates, reconcile them with actual segment
-times, preserve adjacent-program audio, and record uncertain boundaries for
-review.
+
+**Colab prototype:** Good for prototyping alignment of schedules and audio boundaries on
+  sample recordings.
+
+**Implementation approach:** Keep the current clock-aligned FFmpeg segments as immutable
+  source files, then use schedule boundaries to index or
+  assemble program clips. Record actual clip boundaries and
+  link every clip to its source segments.
+
+#### [ ] Handle programs that run early or late
+
+**Build it in steps:** Compare actual recording times with the schedule. Mark overlaps and gaps instead of guessing. Keep audio around uncertain boundaries and let an operator correct the program split later.
+
+
+**Implementation approach:** Treat guide times as estimates and compare actual
+  audio/segment times against adjacent program entries.
+  Preserve uncertain boundary audio, flag overlaps or gaps
+  for review, and never discard source segments.
 
 </details>
 
 <details>
 <summary>Testing and maintainability (3)</summary>
 
-#### [ ] Local end-to-end fixture
+#### [ ] Test the full flow with a sample station
 
-**Approach:** Provide a local mock station page and test media endpoint so a
-full capture-to-segment flow can be exercised without external services.
+**Build it in steps:** Create a local test webpage and a small sample audio source. Run the scraper against them in an automated test. Check that it finds the URL, writes a segment, updates status, and cleans up.
 
-#### [ ] Split the application into importable modules
 
-**Approach:** Move settings, browser capture, FFmpeg process management, worker
-orchestration, and archive code into modules while preserving current behavior
-behind the CLI.
+**Implementation approach:** Create a local HTML player page and test audio endpoint
+  that emit a predictable media request. Run the application
+  against them in CI to verify capture, segment creation,
+  status updates, and cleanup end to end.
 
-#### [ ] Capture and post-processing plugin interfaces
+#### [ ] Break the code into smaller modules
 
-**Approach:** Define narrow strategy interfaces for URL discovery and completed
-segment processing, retaining current Playwright and FFmpeg behavior as default
-plugins.
+**Build it in steps:** Move one area at a time, starting with settings and pause helpers. Add tests before moving browser and FFmpeg code. Keep the command-line behavior the same after each move.
+
+
+**Implementation approach:** Move settings, pause/scheduling helpers, browser capture,
+  FFmpeg process management, archive, and orchestration into
+  separate modules. Preserve the CLI and migrate one boundary
+  at a time with tests to guard behavior.
+
+#### [ ] Allow add-ons for capture and audio processing
+
+**Build it in steps:** Define a small standard that every capture or audio add-on must follow. Keep the current capture as the default. Load only add-ons named in config and report an add-on error without stopping other streams.
+
+
+**Implementation approach:** Define small typed interfaces for URL discovery and
+  completed-segment processors, with the current Playwright
+  and FFmpeg path as built-in implementations. Load only
+  explicitly configured plugins and isolate errors per
+  plugin.
 
 </details>
 
@@ -656,19 +1042,33 @@ plugins.
 <details>
 <summary>Content intelligence and program-aware archiving (2)</summary>
 
-#### [ ] Classify speech, music, silence, noise, and broadcast elements
+#### [ ] Recognize speech, music, silence, and noise
 
-**Google Colab:** Good for evaluating pretrained models on short, representative clips.
+**Build it in steps:** Collect sample audio that is allowed for testing. Try existing models in Colab and compare their results with human labels. Choose a model, then run it after recording and save labels, time ranges, and confidence.
 
-**Approach:** Add an optional post-recording analysis queue that runs local
-audio classifiers on completed segments and stores time ranges and labels.
 
-#### [ ] Refine program boundaries using audio transitions
+**Colab prototype:** Good for evaluating pretrained models on short, representative
+  clips.
 
-**Google Colab:** Good for visualizing transition features and assessing boundary suggestions.
+**Implementation approach:** Build a post-recording analysis pipeline that samples or
+  segments audio and runs local pretrained classifiers,
+  storing time ranges, labels, confidence, and model version.
+  Compare candidate models on representative, rights-cleared
+  clips in Colab before choosing a production model.
 
-**Approach:** Use speech/music transition detection to suggest boundary
-adjustments after schedule-based segmentation, preserving the original audio.
+#### [ ] Improve program split points using audio changes
+
+**Build it in steps:** Start from the station schedule to find likely split times. Analyze a short area around each time for silence or a change in content. Suggest a new boundary for review and create clips without changing original files.
+
+
+**Colab prototype:** Good for visualizing transition features and assessing boundary
+  suggestions.
+
+**Implementation approach:** Use schedule times to propose initial boundaries, then
+  analyze nearby audio for silence, speech/music changes, or
+  transitions. Produce suggested offsets with confidence for
+  human approval and generate clips without modifying source
+  recordings.
 
 </details>
 
