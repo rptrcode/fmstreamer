@@ -18,6 +18,7 @@ wall-clock-aligned MP3 segments using FFmpeg.
 - [Configuration reference](#configuration-reference)
 - [Recording and recovery behavior](#recording-and-recovery-behavior)
 - [Console status and logs](#console-status-and-logs)
+- [Enhancement todo list](#enhancement-todo-list)
 - [Shutdown and scheduling](#shutdown-and-scheduling)
 
 ## Features
@@ -280,6 +281,132 @@ applicable.
 Lifecycle log events include URL capture started/succeeded/failed, recording
 started/stopped, delayed recording start due to a filename collision, and
 worker errors. Captured `.m3u8` URLs are not written to the console logs.
+
+## Enhancement todo list
+
+The items below are proposed improvements based on the current implementation.
+They are not currently implemented.
+
+### Reliability and recovery
+
+- [ ] Add per-stream health checks that distinguish browser capture failures,
+  FFmpeg failures, and stalled network input.
+- [ ] Add bounded exponential-backoff limits with jitter for URL retries.
+- [ ] Preserve a known-good URL for a longer fallback period and record which
+  URL is currently serving.
+- [ ] Detect stalled FFmpeg processes that remain alive but produce no growing
+  output file.
+- [ ] Add FFmpeg output validation, including minimum file size and MP3
+  integrity checks.
+- [ ] Detect stale or orphaned browser tabs and close capture contexts safely.
+- [ ] Add retry and timeout coverage for CDP connection, browser navigation,
+  player-button waits, and network observation.
+- [ ] Support direct stream URLs as a fallback when browser capture fails.
+- [ ] Detect and report overlapping instances before any FFmpeg process starts.
+- [ ] Add graceful recovery after a Chromium or FFmpeg crash.
+
+### Recording quality and media management
+
+- [ ] Add configurable output formats and codecs in addition to segmented MP3.
+- [ ] Support lossless or copy-stream recording modes where the source permits.
+- [ ] Add optional ID3 metadata such as station name, recording time, title,
+  and artist.
+- [ ] Add post-recording media normalization, silence detection, and volume
+  analysis.
+- [ ] Add optional FFmpeg post-processing hooks for trimming, tagging, and
+  transcoding.
+- [ ] Add configurable naming templates instead of the fixed timestamp filename.
+- [ ] Support time-zone-aware scheduling and DST-safe local-time calculations.
+- [ ] Add recording retention policies by age, size, stream, or disk usage.
+- [ ] Add disk-space monitoring and pause recording before storage is exhausted.
+- [ ] Support automatic file concatenation or on-demand archive generation.
+
+### URL discovery and stream configuration
+
+- [ ] Move the fixed `#play_pause_button` selector into per-stream configuration.
+- [ ] Support CSS and XPath selectors for player controls.
+- [ ] Support HLS playlists, DASH manifests, direct audio, or embedded iframe
+  players.
+- [ ] Support fallback selectors and several candidate page URLs per stream.
+- [ ] Add cookie, header, authorization, and browser-profile configuration.
+- [ ] Add stream-specific navigation waits and custom JavaScript hooks.
+- [ ] Add URL allowlists or host validation to reject unexpected capture targets.
+- [ ] Support scheduled URL-capture windows in addition to pause windows.
+- [ ] Validate and log configuration changes from the loaded JSON file.
+- [ ] Support environment-variable and CLI overrides for deployment settings.
+
+### Scheduling and pause behavior
+
+- [ ] Support named schedule profiles that can span multiple streams.
+- [ ] Support weekdays, date ranges, recurring holidays, and overlapping pause
+  windows.
+- [ ] Add recurring start and stop schedules rather than one daily shutdown.
+- [ ] Add pre-pause and post-pause buffers for clean recording boundaries.
+- [ ] Support pause reason priorities and manual pause/resume controls.
+- [ ] Add timezone offsets for remote or cross-region stations.
+- [ ] Publish the next capture and recording action in machine-readable status.
+
+### Operations and observability
+
+- [ ] Add structured JSON logs with timestamps, stream IDs, event types, PIDs,
+  and retry counts.
+- [ ] Rotate, compress, and retain application and FFmpeg logs.
+- [ ] Add optional Prometheus metrics and a health endpoint.
+- [ ] Add a local web dashboard for live status, pause state, logs, and controls.
+- [ ] Add a REST API for status, stream controls, configuration, and archives.
+- [ ] Add notifications for repeated capture failures, FFmpeg exits, disk
+  exhaustion, and daily shutdown.
+- [ ] Support providers such as email, webhook, MQTT, Discord, or ntfy.
+- [ ] Add run statistics for captures, restarts, uptime, bytes, and segment
+  counts.
+- [ ] Add operator commands for pause, resume, restart, and one-time capture.
+- [ ] Provide a foreground `--dry-run` configuration and dependency validator.
+
+### Configuration and deployment
+
+- [ ] Split configuration loading and validation into a dedicated module.
+- [ ] Add JSON Schema validation with clear field-level error messages.
+- [ ] Support hot reload for streams and pause schedules without restarting
+  FFmpeg unnecessarily.
+- [ ] Support `.yaml` and `.toml` configuration as optional formats.
+- [ ] Add Docker and Compose support with Chromium CDP and FFmpeg preinstalled.
+- [ ] Add systemd service and timer examples for startup and daily shutdown.
+- [ ] Add Windows and macOS process handling outside Linux `pgrep`.
+- [ ] Provide resource limits and concurrency tuning for large stream lists.
+- [ ] Support centralized configuration and secrets for managed installations.
+
+### Archive, playback, and integrations
+
+- [ ] Add a searchable archive index for stream, date, time, duration, and file
+  size.
+- [ ] Build a web player with timeline navigation and download support.
+- [ ] Generate optional HLS or on-demand audio previews for the archive.
+- [ ] Upload completed segments to S3-compatible storage or another destination.
+- [ ] Publish completed segments through SMB, NFS, FTP, or an RSS/podcast feed.
+- [ ] Integrate station metadata APIs or an electronic program guide.
+- [ ] Add per-stream tagging and station grouping for the archive.
+
+### Security and privacy
+
+- [ ] Restrict dashboard and API access with authentication and role checks.
+- [ ] Keep secrets out of logs and redact headers and URL credentials.
+- [ ] Validate CDP endpoint hostnames and block unapproved browser navigation.
+- [ ] Run browser and FFmpeg workers under least-privilege OS accounts.
+- [ ] Add optional encryption for uploaded archives and credentials.
+- [ ] Document copyright, privacy, and retention responsibilities for audio.
+
+### Testing and maintainability
+
+- [ ] Add unit tests for pause parsing, midnight intervals, scheduling, status,
+  retries, and filename collisions.
+- [ ] Add mocked CDP and Playwright integration tests for URL discovery.
+- [ ] Add fake FFmpeg process tests for startup, crashes, forced termination,
+  and stderr logging.
+- [ ] Add an end-to-end sample using a local mock station and browser.
+- [ ] Add CI checks for syntax, tests, lint, formatting, and config examples.
+- [ ] Separate orchestration, browser capture, FFmpeg control, storage, and
+  configuration into importable modules.
+- [ ] Add a plugin system for capture strategies and post-processing backends.
 
 ## Shutdown and scheduling
 
