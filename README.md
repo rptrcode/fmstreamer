@@ -57,6 +57,18 @@ Recording starts, URL switches, pauses, shutdowns, and process failures can
 produce a shorter segment than the configured interval. FFmpeg segments remain
 aligned to local clock boundaries.
 
+## Screenshots
+
+The status table shows recording streams and the number of MP3 files created
+during the current service run:
+
+![Active stream status table](docs/images/stream-status-active.png)
+
+Streams inside configured pause windows show as waiting, with FFmpeg stopped
+and the pause reason displayed:
+
+![Paused stream status table](docs/images/stream-status-paused.png)
+
 ## Requirements
 
 - Linux with systemd. The installer supports Ubuntu x86-64 and ARM64 (Ampere).
