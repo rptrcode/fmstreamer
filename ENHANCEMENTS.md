@@ -3,6 +3,9 @@
 This roadmap lists possible improvements. Nothing here is implemented yet.
 Start with the recommendations below; the expandable lists contain the full
 backlog, grouped by difficulty and topic.
+Some items below cite yt-dlp's options as design references. They are
+inspiration for comparable workflows, not a dependency or a recommendation to
+copy options that do not fit continuous radio recording.
 
 ## Recommended starting points
 
@@ -37,7 +40,14 @@ scraper or handle production recordings.
 **Implementation approach:** In `record_stream_worker()`, replace the fixed retry delay
   with capped exponential backoff and random jitter. Reset
   the retry counter after a successful URL capture, and show
-  the next retry time in stream status.
+  the next retry time in stream status. Keep retries responsive
+  to pause windows and service shutdown, and distinguish URL
+  capture retries from FFmpeg reconnect behavior.
+
+**yt-dlp reference:** [Download Options](https://github.com/yt-dlp/yt-dlp#download-options)
+separates retry counts and retry delays by failure type; the
+same separation can guide our capture and file-operation retry
+settings.
 
 #### [ ] Close browser tabs after capture
 
@@ -72,7 +82,15 @@ scraper or handle production recordings.
 **Implementation approach:** Add a validated filename template with known fields such as
   stream name, date, and time. Use it when constructing
   FFmpeg output paths, sanitize stream-derived path
-  components, and retain the existing collision check.
+  components, and retain the existing collision check. Keep
+  paths rooted under the configured output directory and test
+  date changes, invalid fields, path separators, and collisions.
+
+**yt-dlp reference:** [Filesystem Options](https://github.com/yt-dlp/yt-dlp#filesystem-options)
+and [Output Template](https://github.com/yt-dlp/yt-dlp#output-template)
+show configurable output paths and templates. Our template
+should stay intentionally smaller and support only recorder
+fields that can be validated.
 
 </details>
 
@@ -305,6 +323,14 @@ scraper or handle production recordings.
   arguments into validated global or per-stream settings.
   Build FFmpeg arguments from supported format profiles and
   reject incompatible combinations before starting workers.
+  Keep conversion choices explicit so users know when audio
+  is transcoded versus copied.
+
+**yt-dlp reference:** [Video Format Options](https://github.com/yt-dlp/yt-dlp#video-format-options)
+and [Post-processing Options](https://github.com/yt-dlp/yt-dlp#post-processing-options)
+show how output format and conversion are selected. Our
+profiles should focus on audio codecs/containers and FFmpeg
+capabilities actually supported by this recorder.
 
 #### [ ] Keep the original audio quality when possible
 
@@ -324,7 +350,12 @@ scraper or handle production recordings.
 **Implementation approach:** Pass station and timestamp metadata to FFmpeg when writing
   a segment, or run a post-segment tagging step for fields
   FFmpeg cannot set reliably. Sanitize metadata values and
-  test tags with a media probe.
+  test tags with a media probe. Preserve the original segment
+  if tagging fails and report the failure separately.
+
+**yt-dlp reference:** [Post-processing Options](https://github.com/yt-dlp/yt-dlp#post-processing-options)
+includes metadata embedding and post-processing hooks. Here,
+such work should run only after FFmpeg closes the segment.
 
 #### [ ] Check volume, silence, and audio levels
 
@@ -403,7 +434,14 @@ scraper or handle production recordings.
 **Implementation approach:** Parse configuration into a normalized structure, validate
   types and cross-field constraints, then print a redacted
   startup summary of active options. Include stream names and
-  feature states, but never credentials or signed URLs.
+  feature states, but never credentials or signed URLs. Make
+  the summary explicit about effective defaults and whether
+  each optional behavior is enabled.
+
+**yt-dlp reference:** [Configuration](https://github.com/yt-dlp/yt-dlp#configuration)
+documents how command-line settings and configuration files
+work together; our summary should show resolved settings
+without exposing private values.
 
 #### [ ] Override settings from the command line
 
@@ -413,7 +451,15 @@ scraper or handle production recordings.
 **Implementation approach:** Add CLI options for commonly changed settings and define a
   clear precedence order: defaults, config file, environment,
   then CLI. Resolve and validate the final settings once
-  before creating tasks.
+  before creating tasks. Keep service-only options out of
+  scraper runtime overrides unless systemd behavior is
+  intentionally changed.
+
+**yt-dlp reference:** [Usage and Options](https://github.com/yt-dlp/yt-dlp#usage-and-options)
+and [Configuration](https://github.com/yt-dlp/yt-dlp#configuration)
+provide a useful model for a documented CLI/config precedence
+rule. This application should expose only settings useful for
+service operation, not mirror yt-dlp's large option surface.
 
 </details>
 
@@ -443,7 +489,15 @@ scraper or handle production recordings.
 **Implementation approach:** Replace string-concatenated lifecycle records with
   structured logging fields for event, stream, timestamp,
   PID, and retry. Support JSON output as an option while
-  keeping human-readable console logs.
+  keeping human-readable console logs. Include explicit
+  capture/recording transitions and error categories, not
+  high-volume raw request or signed URL details.
+
+**yt-dlp reference:** [Verbosity and Simulation Options](https://github.com/yt-dlp/yt-dlp#verbosity-and-simulation-options)
+offers distinct progress, quiet, and diagnostic output modes.
+For a long-running service, structured lifecycle events and
+systemd journal integration are a better fit than a download
+progress bar.
 
 #### [ ] Expose health and performance information
 
@@ -541,15 +595,25 @@ scraper or handle production recordings.
 <details>
 <summary>Archive, playback, and integrations (4)</summary>
 
-#### [ ] Search recordings by station and date
+#### [ ] Index and search recordings by station and date
 
-**Build it in steps:** Create a small SQLite database that stores each completed file, station, time, size, and check result. Add a search command. On startup, compare the database with files and report missing entries.
+**Build it in steps:** Create a local SQLite index for each segment, recording its stream, start/end time, path, size, and validation status. Write an entry only after a segment is closed, and make updates idempotent so a restart cannot create duplicate records. Add a search command. On startup, reconcile indexed entries with files on disk and report missing, orphaned, or incomplete recordings without deleting anything.
 
 
 **Implementation approach:** Add a SQLite archive index populated when segments close,
-  storing stream, path, start/end time, size, and validation
-  status. Provide a small search CLI first and reconcile the
-  index with files on startup.
+  storing a stable segment ID, stream, path, start/end time,
+  size, and validation status. Track lifecycle states such as
+  recording, complete, and failed/incomplete, then reconcile
+  interrupted records with files on startup. Provide a
+  read-only search/report CLI first; do not make the index a
+  reason to overwrite or delete recordings.
+
+**yt-dlp reference:** [Download Archive](https://github.com/yt-dlp/yt-dlp#video-selection)
+tracks completed downloads to avoid repeating work, while
+[Filesystem Options](https://github.com/yt-dlp/yt-dlp#filesystem-options)
+includes sidecar metadata output. Our index should add
+recorder-specific completion and recovery state rather than
+relying only on a filename or archive marker.
 
 #### [ ] Create short web-playable previews
 
@@ -765,6 +829,11 @@ scraper or handle production recordings.
   Track failures independently so slow post-processing cannot
   block live stream workers.
 
+**yt-dlp reference:** [Post-processing Options](https://github.com/yt-dlp/yt-dlp#post-processing-options)
+supports work after a download stage. Our equivalent should
+use a bounded queue and must not run on an actively written
+segment or stall live capture.
+
 #### [ ] Use the right local time for each station
 
 **Build it in steps:** Store each station’s timezone in config. Use timezone-aware time values for pauses and schedules. Test daylight-saving clock changes and store a UTC time as well as the station’s local time.
@@ -800,6 +869,12 @@ scraper or handle production recordings.
   files or environment-backed secrets. Validate access
   settings and redact them from diagnostics.
 
+**yt-dlp reference:** [Authentication Options](https://github.com/yt-dlp/yt-dlp#authentication-options)
+and [Network Options](https://github.com/yt-dlp/yt-dlp#network-options)
+show cookie and request-header patterns. Reuse the concepts
+only where a station requires them; do not put credentials in
+the main config or command line.
+
 #### [ ] Customize how each station page is opened
 
 **Build it in steps:** Add per-station options for when navigation is ready and which embedded player to use. Allow custom page scripts only when explicitly configured. Test each option with a mock page before using it on a live station.
@@ -808,7 +883,18 @@ scraper or handle production recordings.
 **Implementation approach:** Add per-stream navigation options such as readiness
   condition, iframe selector, and permitted JavaScript setup.
   Keep scripts opt-in and constrain them to the isolated page
-  context.
+  context. If a station needs authentication, prefer browser
+  storage state or cookies with restrictive file permissions;
+  pass only explicitly configured request headers to the
+  browser and, where required, FFmpeg. Redact credentials,
+  cookies, authorization headers, and signed URLs from logs.
+
+**yt-dlp reference:** [Network Options](https://github.com/yt-dlp/yt-dlp#network-options)
+and [Authentication Options](https://github.com/yt-dlp/yt-dlp#authentication-options)
+cover custom headers, cookies, and other request context.
+For this app, authentication should use the existing isolated
+browser capture and protected local secrets rather than
+exposing a general-purpose command-line credential interface.
 
 </details>
 
