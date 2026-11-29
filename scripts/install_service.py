@@ -114,18 +114,29 @@ def render_unit(project_dir):
     return rendered
 
 
-def render_browser_unit(browser_binary, cdp_port):
-    """Render the browser unit with an installed executable and configured CDP port."""
+def render_browser_unit(browser_binary, cdp_port, service_home):
+    """Render the browser unit with explicit executable, home, and CDP settings."""
     template = BROWSER_UNIT_TEMPLATE.read_text(encoding="utf-8")
-    binary = str(Path(browser_binary).resolve())
-    quoted_binary = (
-        '"'
-        + binary.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
-        + '"'
-    )
-    rendered = template.replace("@CHROMIUM_BINARY@", quoted_binary)
-    rendered = rendered.replace("@CDP_PORT@", str(cdp_port))
-    if "@CHROMIUM_BINARY@" in rendered or "@CDP_PORT@" in rendered:
+
+    def quote_argument(value):
+        escaped = str(value).replace("%", "%%").replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+
+    binary = quote_argument(Path(browser_binary).resolve())
+    service_home = Path(service_home).resolve()
+    substitutions = {
+        "@CHROMIUM_BINARY@": binary,
+        "@CDP_PORT@": str(cdp_port),
+        "@SERVICE_HOME@": quote_argument(service_home),
+        "@CACHE_DIR@": quote_argument(service_home / ".cache/fmstreamer"),
+        "@PROFILE_DIR@": quote_argument(
+            service_home / ".cache/fmstreamer/chromium-profile"
+        ),
+    }
+    rendered = template
+    for placeholder, value in substitutions.items():
+        rendered = rendered.replace(placeholder, value)
+    if any(placeholder in rendered for placeholder in substitutions):
         raise ValueError("Could not render the Chromium systemd unit.")
     return rendered
 
@@ -158,9 +169,13 @@ def install_service(
     config = load_config(Path(project_dir) / "config.json")
     binary_path = resolve_chromium_binary(browser_binary)
     browser_port = get_cdp_port(config)
+    try:
+        service_home = Path(pwd.getpwnam(service_user).pw_dir)
+    except KeyError as error:
+        raise ValueError(f"Linux service account does not exist: {service_user}") from error
     unit_contents = (
         render_unit(project_dir),
-        render_browser_unit(binary_path, browser_port),
+        render_browser_unit(binary_path, browser_port, service_home),
     )
     temporary_paths = []
     try:

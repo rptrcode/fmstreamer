@@ -7,10 +7,10 @@ PartOf=fmstreamer@%i.service
 [Service]
 Type=simple
 User=%i
-Environment=HOME=%h
+Environment=HOME=@SERVICE_HOME@
 UMask=0077
-ExecStartPre=/usr/bin/mkdir -p %h/.cache/fmstreamer
-ExecStart=@CHROMIUM_BINARY@ --headless=new --no-first-run --no-default-browser-check --disable-background-networking --remote-debugging-address=127.0.0.1 --remote-debugging-port=@CDP_PORT@ --user-data-dir=%h/.cache/fmstreamer/chromium-profile about:blank
+ExecStartPre=/usr/bin/mkdir -p @CACHE_DIR@
+ExecStart=@CHROMIUM_BINARY@ --headless=new --no-first-run --no-default-browser-check --disable-background-networking --remote-debugging-address=127.0.0.1 --remote-debugging-port=@CDP_PORT@ --user-data-dir=@PROFILE_DIR@ about:blank
 Restart=always
 RestartSec=5s
 KillSignal=SIGTERM

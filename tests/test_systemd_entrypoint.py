@@ -108,5 +108,7 @@ def test_chromium_template_binds_cdp_to_loopback_and_restarts():
     assert "User=%i" in unit
     assert "--remote-debugging-address=127.0.0.1" in unit
     assert "--remote-debugging-port=@CDP_PORT@" in unit
-    assert "--user-data-dir=%h/.cache/fmstreamer/chromium-profile" in unit
+    assert "Environment=HOME=@SERVICE_HOME@" in unit
+    assert "ExecStartPre=/usr/bin/mkdir -p @CACHE_DIR@" in unit
+    assert "--user-data-dir=@PROFILE_DIR@" in unit
     assert "Restart=always" in unit

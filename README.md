@@ -71,7 +71,9 @@ and the pause reason displayed:
 
 ## Requirements
 
-- Linux with systemd. The installer supports Ubuntu x86-64 and ARM64 (Ampere).
+- Linux with systemd. The installer supports Ubuntu x86-64 and ARM64 (Ampere);
+  Oracle Linux on OCI Ampere can be used when a compatible Chromium binary is
+  available.
 - Python 3.9 or later.
 - The `playwright` Python package.
 - Chrome or Chromium installed on the host. The installer checks for an
@@ -100,6 +102,66 @@ The application reads `config.json` from its current working directory.
 `config.json` is intentionally ignored by Git. Keep private station lists,
 local schedules, credentials, and temporary authorization tokens in the local
 file; do not commit them.
+
+### Install Chromium
+
+The service installer uses an existing Chrome or Chromium executable; it does
+not install browser packages. The browser service binds its CDP endpoint to
+loopback, so do not expose the CDP port publicly.
+
+#### Oracle Linux on OCI Ampere
+
+Confirm the VM architecture and check the enabled DNF repositories for an
+ARM64 Chromium package:
+
+```bash
+uname -m
+sudo dnf makecache
+dnf search chromium
+```
+
+Package availability and names vary by Oracle Linux release and enabled
+repositories. If a trusted repository provides Chromium, install the package
+name shown by `dnf search`; do not install Google Chrome's x86-64 RPM on an
+Ampere VM. Verify the installed executable:
+
+```bash
+CHROMIUM_BIN="$(command -v chromium || command -v chromium-browser)"
+"$CHROMIUM_BIN" --version
+```
+
+If the installer does not find it automatically, pass its path with
+`--browser-binary "$CHROMIUM_BIN"` when running the installer. If no compatible
+package is available from a trusted source, Oracle Linux is not listed as a
+Playwright-supported Linux distribution; a Playwright-downloaded browser there
+may require additional system libraries and is not guaranteed to work.
+
+#### Ubuntu ARM64
+
+Ubuntu's `chromium-browser` package on current releases is a transition to the
+Snap-packaged Chromium. Install it through Ubuntu's configured repositories
+and verify the executable:
+
+```bash
+sudo apt update
+sudo apt install -y chromium-browser
+CHROMIUM_BIN="$(command -v chromium || command -v chromium-browser)"
+"$CHROMIUM_BIN" --version
+```
+
+Alternatively, Playwright supports Linux ARM64 on Debian and Ubuntu and can
+install its Chromium build into the current user's cache:
+
+```bash
+.venv/bin/python -m playwright install chromium
+CHROMIUM_BIN="$(
+  .venv/bin/python -c 'from playwright.sync_api import sync_playwright; p = sync_playwright().start(); print(p.chromium.executable_path); p.stop()'
+)"
+"$CHROMIUM_BIN" --version
+```
+
+Use the same account to install the browser and run the services so that the
+service account can access the downloaded browser.
 
 ### Install the systemd services
 

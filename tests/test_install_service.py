@@ -87,12 +87,36 @@ def test_render_unit_uses_selected_project_path(valid_project):
 
 
 def test_render_browser_unit_binds_configured_port_to_loopback(valid_project):
-    rendered = install_service.render_browser_unit(valid_project / "chromium", 9222)
+    rendered = install_service.render_browser_unit(
+        valid_project / "chromium",
+        9222,
+        "/home/opc",
+    )
 
     assert f'ExecStart="{valid_project.resolve()}/chromium"' in rendered
     assert "--remote-debugging-address=127.0.0.1" in rendered
     assert "--remote-debugging-port=9222" in rendered
-    assert "--user-data-dir=%h/.cache/fmstreamer/chromium-profile" in rendered
+    assert 'Environment=HOME="/home/opc"' in rendered
+    assert 'ExecStartPre=/usr/bin/mkdir -p "/home/opc/.cache/fmstreamer"' in rendered
+    assert (
+        '--user-data-dir="/home/opc/.cache/fmstreamer/chromium-profile"'
+        in rendered
+    )
+    assert "%h" not in rendered
+
+
+def test_render_browser_unit_quotes_home_directory_with_spaces(valid_project):
+    rendered = install_service.render_browser_unit(
+        valid_project / "chromium",
+        9222,
+        "/home/service account",
+    )
+
+    assert 'Environment=HOME="/home/service account"' in rendered
+    assert (
+        '--user-data-dir="/home/service account/.cache/fmstreamer/chromium-profile"'
+        in rendered
+    )
 
 
 def test_cdp_port_rejects_remote_endpoint():
