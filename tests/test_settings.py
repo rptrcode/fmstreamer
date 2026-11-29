@@ -25,13 +25,11 @@ def test_optional_settings_use_defaults():
     config = example_config()
     del config["url_refresh_interval_hours"]
     del config["url_capture_gap_seconds"]
-    del config["watchdog_enabled"]
 
     validated = validate_config(config)
 
     assert validated["url_refresh_interval_hours"] == 3
     assert validated["url_capture_gap_seconds"] == 120
-    assert validated["watchdog_enabled"] is False
 
 
 @pytest.mark.parametrize(
@@ -41,10 +39,8 @@ def test_optional_settings_use_defaults():
         ("segment_time_seconds", 60, "must equal 'capture_interval_minutes'"),
         ("capture_retries", -1, "must be a non-negative integer"),
         ("url_capture_gap_seconds", 0, "must be a positive integer"),
-        ("daily_shutdown_enabled", "false", "must be a boolean"),
-        ("watchdog_enabled", "false", "must be a boolean"),
-        ("daily_shutdown_time", "25:00", "must be a valid time"),
         ("streams", {}, "must be a list"),
+        ("streams", [], "must contain at least one stream"),
     ],
 )
 def test_invalid_settings_are_rejected(key, value, message):

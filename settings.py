@@ -1,7 +1,6 @@
 """Load and validate scraper settings from JSON files."""
 
 import json
-from datetime import datetime
 
 
 class ConfigurationError(ValueError):
@@ -18,8 +17,6 @@ REQUIRED_KEYS = {
     "page_navigation_timeout_ms",
     "play_button_timeout_ms",
     "status_refresh_seconds",
-    "daily_shutdown_enabled",
-    "daily_shutdown_time",
     "audio_bitrate",
     "loglevel",
     "capture_timeout",
@@ -59,7 +56,6 @@ def validate_config(config, source="configuration"):
     normalized = dict(config)
     normalized.setdefault("url_refresh_interval_hours", 3)
     normalized.setdefault("url_capture_gap_seconds", 120)
-    normalized.setdefault("watchdog_enabled", False)
 
     capture_interval = normalized["capture_interval_minutes"]
     if (
@@ -98,26 +94,9 @@ def validate_config(config, source="configuration"):
         if type(value) is not int or value <= 0:
             raise ConfigurationError(f"'{key}' must be a positive integer.")
 
-    if type(normalized["daily_shutdown_enabled"]) is not bool:
-        raise ConfigurationError("'daily_shutdown_enabled' must be a boolean.")
-    if type(normalized["watchdog_enabled"]) is not bool:
-        raise ConfigurationError("'watchdog_enabled' must be a boolean.")
-
-    shutdown_time = normalized["daily_shutdown_time"]
-    if not isinstance(shutdown_time, str):
-        raise ConfigurationError(
-            "'daily_shutdown_time' must be a string in HH:MM format."
-        )
-    try:
-        parsed_shutdown_time = datetime.strptime(shutdown_time, "%H:%M")
-    except ValueError as error:
-        raise ConfigurationError(
-            "'daily_shutdown_time' must be a valid time in HH:MM format."
-        ) from error
-    if parsed_shutdown_time.strftime("%H:%M") != shutdown_time:
-        raise ConfigurationError("'daily_shutdown_time' must be in HH:MM format.")
-
     if not isinstance(normalized["streams"], list):
         raise ConfigurationError("'streams' must be a list.")
+    if not normalized["streams"]:
+        raise ConfigurationError("'streams' must contain at least one stream.")
 
     return normalized

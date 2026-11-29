@@ -2,9 +2,9 @@
 
 Top-level flow:
 1. Load and validate config.json, including stream names, page URLs, timing, pause windows,
-   output settings, and the optional daily shutdown.
-2. Start main(), which validates that FFmpeg is not already running and initializes status,
-   URL-capture serialization, stream worker tasks, status printing, and daily shutdown.
+   and output settings.
+2. Start main(), which initializes status, URL-capture serialization, stream worker tasks,
+   and status printing.
 3. Each record_stream_worker() independently refreshes its stream URL, observes pause
    intervals, starts or restarts FFmpeg, detects unexpected exits, and cleans up on shutdown.
 4. UrlCaptureCoordinator.capture() serializes browser-based URL discovery across streams and
@@ -17,12 +17,13 @@ Top-level flow:
 import argparse
 import asyncio
 import os
+import signal
 import subprocess
 import sys
 from datetime import datetime, timedelta
 
-from instance_lock import acquire_instance_lock, get_inherited_instance_lock
 from settings import ConfigurationError, load_config
+from systemd_guard import require_systemd_service
 
 STREAM_STATUS = {}
 
@@ -105,28 +106,6 @@ def log_ffmpeg_output(stderr, stream_name):
     """Forward each line from an FFmpeg stderr pipe into the stream log."""
     for line in stderr:
         log(line.rstrip("\r\n"), stream=stream_name)
-
-
-def get_running_ffmpeg_pids():
-    """Return running FFmpeg PIDs or exit with an error if process discovery fails."""
-    try:
-        result = subprocess.run(
-            ["pgrep", "-x", "ffmpeg"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-    except OSError as e:
-        log(f"[-] Error: Could not check for running FFmpeg processes: {e}")
-        raise SystemExit(1) from e
-
-    if result.returncode == 0:
-        return result.stdout.splitlines()
-    if result.returncode == 1:
-        return []
-
-    log(f"[-] Error: Could not check for running FFmpeg processes: {result.stderr.strip()}")
-    raise SystemExit(1)
 
 
 class UrlCaptureCoordinator:
@@ -870,29 +849,6 @@ async def record_stream_worker(
         raise
 
 
-async def stop_workers_at_configured_time(worker_tasks, capture_coordinator):
-    """Wait until the daily shutdown time, then reject captures and cancel all workers."""
-    now = datetime.now()
-    shutdown_time = datetime.strptime(DAILY_SHUTDOWN_TIME, "%H:%M").time()
-    shutdown_at = now.replace(
-        hour=shutdown_time.hour,
-        minute=shutdown_time.minute,
-        second=0,
-        microsecond=0,
-    )
-    if shutdown_at <= now:
-        shutdown_at += timedelta(days=1)
-    await asyncio.sleep((shutdown_at - now).total_seconds())
-    log(
-        f"[!] Daily shutdown time reached ({DAILY_SHUTDOWN_TIME}). "
-        "Stopping all stream workers..."
-    )
-    capture_coordinator.stop_accepting()
-    for task in worker_tasks:
-        if not task.done():
-            task.cancel()
-
-
 async def main():
     """Parse CLI options, initialize shared services, run workers, and perform final cleanup."""
     global CDP_URL
@@ -906,8 +862,6 @@ async def main():
     global STATUS_REFRESH_SECONDS
     global URL_REFRESH_INTERVAL_HOURS
     global URL_CAPTURE_GAP_SECONDS
-    global DAILY_SHUTDOWN_ENABLED
-    global DAILY_SHUTDOWN_TIME
     global AUDIO_BITRATE
     global LOG_LEVEL
     global CAPTURE_TIMEOUT
@@ -930,8 +884,6 @@ async def main():
     STATUS_REFRESH_SECONDS = config["status_refresh_seconds"]
     URL_REFRESH_INTERVAL_HOURS = config["url_refresh_interval_hours"]
     URL_CAPTURE_GAP_SECONDS = config["url_capture_gap_seconds"]
-    DAILY_SHUTDOWN_ENABLED = config["daily_shutdown_enabled"]
-    DAILY_SHUTDOWN_TIME = config["daily_shutdown_time"]
     AUDIO_BITRATE = config["audio_bitrate"]
     LOG_LEVEL = config["loglevel"]
     CAPTURE_TIMEOUT = config["capture_timeout"]
@@ -973,14 +925,6 @@ async def main():
         if requested_start_time <= now:
             requested_start_time += timedelta(days=1)
 
-    ffmpeg_pids = get_running_ffmpeg_pids()
-    if ffmpeg_pids:
-        log(
-            f"[-] Error: FFmpeg is already running (PID(s): {', '.join(ffmpeg_pids)}). "
-            "Stop the existing process before starting the scraper."
-        )
-        raise SystemExit(1)
-
     if not STREAMS:
         log("[-] Error: No streams defined in config.json.")
         return
@@ -1004,7 +948,7 @@ async def main():
     log(
         f"[+] Starting {len(STREAMS)} stream(s), {startup_mode}. "
         f"Captures are serialized with a {URL_CAPTURE_GAP_SECONDS}s gap. "
-        "Press Ctrl+C to stop all."
+        "Stop the systemd service to stop all."
     )
 
     status_start_time = datetime.now()
@@ -1033,15 +977,11 @@ async def main():
         for stream in STREAMS
     ]
     status_task = asyncio.create_task(print_stream_status_periodically())
-    shutdown_task = (
-        asyncio.create_task(
-            stop_workers_at_configured_time(worker_tasks, capture_coordinator)
-        )
-        if DAILY_SHUTDOWN_ENABLED
-        else None
-    )
-    if DAILY_SHUTDOWN_ENABLED:
-        log(f"[+] Daily shutdown enabled for {DAILY_SHUTDOWN_TIME}.")
+    loop = asyncio.get_running_loop()
+    main_task = asyncio.current_task()
+    if main_task is None:
+        raise RuntimeError("Scraper main task is not available.")
+    loop.add_signal_handler(signal.SIGTERM, main_task.cancel)
 
     try:
         await asyncio.gather(*worker_tasks)
@@ -1055,24 +995,16 @@ async def main():
         await asyncio.gather(*worker_tasks, return_exceptions=True)
         status_task.cancel()
         await asyncio.gather(status_task, return_exceptions=True)
-        if shutdown_task:
-            shutdown_task.cancel()
-            await asyncio.gather(shutdown_task, return_exceptions=True)
         log("\n[!] All streams and subprocesses have been stopped safely.")
 
 
 if __name__ == "__main__":
-    instance_lock = get_inherited_instance_lock()
     try:
-        if instance_lock is None:
-            try:
-                instance_lock = acquire_instance_lock()
-            except BlockingIOError:
-                log("[-] Error: Another scraper instance is already running.")
-                raise SystemExit(1)
+        require_systemd_service()
+    except RuntimeError as error:
+        log(f"[-] Error: {error}")
+        raise SystemExit(1) from error
+    try:
         asyncio.run(main())
     except KeyboardInterrupt:
-        log("\n[!] Application interrupted by user (Ctrl+C). Exiting...")
-    finally:
-        if instance_lock:
-            instance_lock.close()
+        log("\n[!] Application interrupted. Exiting...")

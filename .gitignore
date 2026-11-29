@@ -14,7 +14,6 @@ __pycache__/
 # Recording output and runtime files
 /fm_archive/
 /recordings/
-/.scraper.lock
 *.mp3
 /fmscraper_logs_*
 /.venv/

@@ -10,11 +10,7 @@ wall-clock-aligned MP3 segments using FFmpeg.
 - [Configuration setup](#configuration-setup)
 - [Code flow](#code-flow)
 - [Implementation reference](#implementation-reference)
-- [Commands](#commands)
-  - [Start recording as soon as URLs are captured](#start-recording-as-soon-as-urls-are-captured)
-  - [Use the `--capture-now` compatibility option](#use-the---capture-now-compatibility-option)
-  - [Schedule the first recording with `--start-at`](#schedule-the-first-recording-with---start-at)
-  - [Display command help](#display-command-help)
+- [Systemd service](#systemd-service)
 - [Configuration reference](#configuration-reference)
 - [Recording and recovery behavior](#recording-and-recovery-behavior)
 - [Console status and logs](#console-status-and-logs)
@@ -52,8 +48,8 @@ wall-clock-aligned MP3 segments using FFmpeg.
   consume keystrokes intended for the shell.
 - Emits lifecycle events such as `url_capture`, `stream_record_started`, and
   `stream_recording_stopped`. Captured stream URLs are not printed.
-- Stops worker tasks and their FFmpeg processes on Ctrl+C or configured daily
-  shutdown.
+- Stops worker tasks and their FFmpeg processes on systemd service stop or
+  system shutdown.
 
 Recording starts, URL switches, pauses, shutdowns, and process failures can
 produce a shorter segment than the configured interval. FFmpeg segments remain
@@ -66,7 +62,7 @@ aligned to local clock boundaries.
 - Chromium running with remote debugging/CDP enabled at the configured
   `cdp_url`. The scraper connects to the existing browser; it does not launch
   or install Chromium.
-- `ffmpeg` (with the `libmp3lame` encoder) and `pgrep` available on `PATH`.
+- `ffmpeg` (with the `libmp3lame` encoder) available on `PATH`.
 - A station page with a visible player control matching `#play_pause_button`
   that causes an `.m3u8` request when clicked.
 
@@ -91,7 +87,7 @@ To run the same checks locally, install the development dependencies and run:
 ```bash
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements-dev.txt
-.venv/bin/python -m compileall -q fmscraper.py settings.py instance_lock.py scripts tests
+.venv/bin/python -m compileall -q fmscraper.py fmscraper_service.py systemd_guard.py settings.py scripts systemd tests
 .venv/bin/python -c "from settings import load_config; load_config('config.example.json')"
 .venv/bin/ruff check .
 .venv/bin/pytest -q
@@ -112,7 +108,7 @@ cp config.example.json config.json
 ```
 
 Edit `config.json` for your CDP endpoint, output location, station pages, and
-pause schedules. Then run one of the commands in [Commands](#commands).
+pause schedules. Then install and start the [systemd service](#systemd-service).
 
 `config.json` is intentionally ignored by Git. Keep private station lists,
 local schedules, credentials, and temporary authorization tokens in the local
@@ -120,13 +116,17 @@ file; do not commit them.
 
 ## Code flow
 
-The following sequence describes the application's normal execution path:
+The supported entry point is `fmscraper_service.py`; it runs the recording
+workflow and accepts starts only from an `fmstreamer@<user>.service` systemd
+unit. `fmscraper.py` is retained as a fallback copy and also rejects launches
+outside that service.
 
-1. `fmscraper.py` loads `config.json`, validates required settings and stream
-   definitions, and resolves optional URL-refresh and capture-gap settings.
+1. The systemd-only entry point `fmscraper_service.py` loads `config.json`,
+   validates required settings and stream definitions, and resolves optional
+   URL-refresh and capture-gap settings.
 2. `main()` parses `--capture-now` and `--start-at`, rejects overlapping
-   startup options or invalid times, and prevents startup when FFmpeg or
-   configured streams are unavailable.
+   startup options or invalid times, and checks that configured streams are
+   available.
 3. `main()` initializes shared stream status, creates one URL-capture
    coordinator, and starts one `record_stream_worker()` task per stream.
 4. Each worker waits for configured pause windows to end, requests a stream
@@ -142,7 +142,7 @@ The following sequence describes the application's normal execution path:
    the old process and starts a new one.
 8. `start_ffmpeg_recording()` launches FFmpeg with wall-clock-aligned MP3
    segments. Recording and URL state continue independently until a pause,
-   process failure, daily shutdown, or Ctrl+C ends the run.
+   process failure, or systemd stopping the service ends the run.
 9. Cleanup cancels worker and status tasks, stops FFmpeg processes gracefully,
    and rejects any pending URL captures.
 
@@ -156,7 +156,6 @@ The following sequence describes the application's normal execution path:
 | `print_stream_status()` | Renders the console status table once. |
 | `print_stream_status_periodically()` | Reprints status at the configured refresh interval. |
 | `log_ffmpeg_output()` | Forwards FFmpeg stderr lines to the stream log. |
-| `get_running_ffmpeg_pids()` | Detects existing `ffmpeg` processes and prevents conflicting startup. |
 | `UrlCaptureCoordinator` | Serializes browser captures and enforces pauses and the shared gap. |
 | `capture()` | Acquires the shared capture slot and runs one coordinated URL capture. |
 | `stop_accepting()` | Stops the coordinator from accepting future URL captures. |
@@ -172,63 +171,91 @@ The following sequence describes the application's normal execution path:
 | `report_unexpected_exit()` | Handles an exited FFmpeg process and schedules URL re-capture. |
 | `launch_recording()` | Checks duplicate output names and starts FFmpeg when ready. |
 | `stop_for_pause()` | Stops recording and clears URL state during a pause. |
-| `stop_workers_at_configured_time()` | Cancels all workers at the configured local daily shutdown time. |
 | `main()` | Initializes all tasks and services, runs them, and cleans up on exit. |
 
-## Commands
+## Systemd service
 
-Run commands from the project directory so the scraper can find `config.json`.
-Use `python3` instead of `python` if that is how Python is named in your
-environment.
+The scraper is intended to be controlled only through systemd. The old direct
+Python commands and hourly cron watchdog are retired. Both Python entry points
+reject launches outside the matching system service, and systemd owns service
+restart and process shutdown.
 
-### Start recording as soon as URLs are captured
-
-```bash
-python fmscraper.py
-```
-
-This is the normal mode. The scraper starts URL capture immediately, then
-starts each stream's FFmpeg recording as soon as that stream's URL is captured.
-Keep the process running to continue scheduled URL refreshes and recording.
-
-### Use the `--capture-now` compatibility option
+The installer uses the selected checkout path when rendering the service unit,
+so the repository does not need to be in a fixed directory. It supports Ubuntu
+x86-64 and ARM64 (Ampere). First create `config.json`, install project
+dependencies, and run the installer without options to validate the setup:
 
 ```bash
-python fmscraper.py --capture-now
+python3 scripts/install_service.py
 ```
 
-This legacy option is retained for compatibility. It has the same behavior as
-running `python fmscraper.py` with no arguments: URL capture starts immediately.
-It cannot be combined with `--start-at`.
-
-### Schedule the first recording with `--start-at`
+No options means validation only: it checks the Linux account, config, virtual
+environment, installed Chrome/Chromium executable, and service templates without
+installing or starting anything. Install Chrome or Chromium yourself before
+running this script; the installer does not install system packages. If the
+browser executable is not on `PATH`, provide its path with `--browser-binary`.
+Choose an explicit action to make system changes:
 
 ```bash
-python fmscraper.py --start-at 1500
+python3 scripts/install_service.py --install
+python3 scripts/install_service.py --enable
+python3 scripts/install_service.py --start
 ```
 
-Replace `1500` with the desired local time in 24-hour `HHMM` format. The
-scraper captures URLs immediately but delays the first recording until the next
-occurrence of that time. The requested time must align with the configured
-segment interval. For example, with a 15-minute interval, use a time ending in
-`00`, `15`, `30`, or `45`.
+`--install` installs both system units only. `--enable` also enables Chromium
+and the scraper at boot, without starting either now. `--start` installs and
+enables both, starts Chromium first, then starts the scraper. The scraper unit
+also depends on its matching Chromium service. The browser service uses the
+port from `cdp_url`, binds CDP to `127.0.0.1`, and stores its profile under the
+service account's `~/.cache/fmstreamer/chromium-profile`.
 
-If a stream's URL is not ready by the requested time, that stream starts as
-soon as its URL is captured; it does not wait for the next interval boundary.
-Do not use this option together with `--capture-now`.
+When using this installer, `cdp_url` must be an HTTP endpoint on
+`localhost` or `127.0.0.1` with an explicit port.
 
-### Display command help
+These actions use `sudo` to install the system units. The service account
+defaults to the current account; use `--user ACCOUNT` to select another account
+and `--project-dir PATH` to select the checkout. The selected account must be
+able to read the checkout, `.venv`, and `config.json`, and write to the
+configured recording directory. The installer's `--force` option replaces
+existing scraper and browser unit templates.
+
+To stop and remove the service, run:
 
 ```bash
-python fmscraper.py --help
+python3 scripts/install_service.py --uninstall
 ```
 
-Prints the available command-line options and exits without starting captures
-or FFmpeg.
+This stops and disables both services for the current account, removes both
+installed system-wide unit templates, and reloads systemd. It does not delete
+the checkout, virtual environment, configuration, browser profile, or
+recordings. Run it from any copy of the repository that contains the installer;
+it does not require the project config or Chrome/Chromium to still exist. The
+command uses `sudo`. This removes the shared templates, so use it when removing
+the scraper service from the host, not when other accounts still depend on them.
 
-At startup, the scraper exits if it detects **any** running process named
-`ffmpeg`, not just one started for a configured stream. Stop existing FFmpeg
-processes before starting the scraper.
+The service instance name includes the Linux account. For example, when run as
+`ubuntu`, manage it with:
+
+```bash
+sudo systemctl status fmstreamer@"$USER".service
+sudo systemctl restart fmstreamer@"$USER".service
+sudo systemctl stop fmstreamer@"$USER".service
+sudo journalctl -u fmstreamer@"$USER".service -f
+sudo systemctl status fmstreamer-chromium@"$USER".service
+sudo journalctl -u fmstreamer-chromium@"$USER".service -f
+```
+
+The scraper runs continuously under systemd and restarts whenever it exits,
+including after an otherwise clean exit. An explicit `systemctl stop` still
+leaves it stopped. systemd's start-rate limit prevents an unlimited rapid
+restart loop. It
+does not have an application-level daily stop. Stream workers wait during their
+configured pause periods; browser URL capture happens only at startup, on the
+configured refresh schedule, or when recovery requires a fresh URL. The service
+sends SIGTERM on stop; the scraper handles it by cancelling workers and allowing
+FFmpeg cleanup to complete. Its process is guarded by the systemd-unit check as
+a safeguard against accidental direct launches; this is not a security
+boundary against root or administrators who can alter the unit.
 
 ## Configuration reference
 
@@ -251,9 +278,6 @@ your local `config.json` take effect at startup.
 | `capture_timeout` | Maximum time, in seconds, to wait for an `.m3u8` request after starting playback. |
 | `audio_bitrate` | MP3 audio bitrate passed to FFmpeg. |
 | `loglevel` | FFmpeg log level. |
-| `daily_shutdown_enabled` | Whether to stop all workers at `daily_shutdown_time`. |
-| `daily_shutdown_time` | Local daily shutdown time in 24-hour `HH:MM` format. |
-| `watchdog_enabled` | Whether the optional hourly host cron check should start the scraper if it is stopped. Defaults to `false`; when disabled, the check exits without output. |
 | `streams` | Stream definitions. Each entry requires `name` and `page_url`; `pause_time` is optional. |
 
 `capture_interval_minutes` must divide 60, and `segment_time_seconds` must be
@@ -300,7 +324,10 @@ The status table prints once at startup and then every `status_refresh_seconds`
 (300 seconds with the example configuration). It includes each stream's
 captured-URL state, whether FFmpeg is active, its PID when active, the next
 scheduled action and time, and the reason recording is stopped when
-applicable.
+applicable. The `Files` column counts `.mp3` files created for each stream
+during the current service run, including a segment FFmpeg is actively writing.
+Files already present when the service starts are excluded; the count resets
+when the service starts again.
 
 Lifecycle log events include URL capture started/succeeded/failed, recording
 started/stopped, delayed recording start due to a filename collision, and
@@ -313,63 +340,8 @@ is documented in [ENHANCEMENTS.md](./ENHANCEMENTS.md).
 
 ## Shutdown and scheduling
 
-Press Ctrl+C to stop the application cleanly. Avoid Ctrl+Z: on Unix-like
-systems it suspends the process rather than shutting it down, so stream workers
-and FFmpeg may not be cleaned up until the process is resumed and stopped.
-The scraper closes its instance-lock handle during a normal Ctrl+C shutdown.
-If the terminal closes or the process is forcibly terminated, cleanup may not
-run, but the operating system releases the lock as soon as the scraper process
-exits. The `.scraper.lock` file itself can remain on disk; only an active
-process lock prevents another scraper from starting. If the process is
-suspended with Ctrl+Z, it still holds the lock until it is resumed and exits.
-FFmpeg is started with terminal input disabled. If `daily_shutdown_enabled` is
-true, workers are also stopped at `daily_shutdown_time` using the machine's
-local clock. An external system scheduler (such as cron or systemd) can be
-used to start the scraper; startup scheduling is not managed by the
-application.
-
-### Optional hourly cron watchdog
-
-The watchdog is a host-side cron job, not a GitHub Actions workflow. It checks
-whether this project's `fmscraper.py` process is running and starts it if it is
-not. Starting the scraper also starts its configured stream recording workers.
-The scraper and watchdog use the same `.scraper.lock` file. A manual scraper
-start holds this lock for its lifetime, so a cron check will see it is running.
-When cron starts the scraper, it passes the held lock to the child process
-before exiting. A second manual or cron start cannot take the lock and will not
-start another scraper. The operating system releases the lock when the scraper
-exits; the ignored lock file may remain on disk and does not mean the scraper
-is still running.
-
-Set this in your local `config.json` to enable it:
-
-```json
-"watchdog_enabled": true
-```
-
-The setting defaults to `false`. When it is false, the checker exits silently
-without creating files or starting processes.
-
-Set up the project virtual environment and install the scraper dependencies:
-
-```bash
-cd /absolute/path/to/fmstreamer
-python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
-cp config.example.json config.json
-```
-
-Set `watchdog_enabled` in `config.json`, then add an hourly cron entry using
-the absolute paths for your checkout:
-
-```cron
-0 * * * * /absolute/path/to/fmstreamer/.venv/bin/python /absolute/path/to/fmstreamer/scripts/check_scraper.py
-```
-
-Edit the cron schedule with `crontab -e`. The checker reads `config.json` from
-the project directory, even when cron runs with a different working directory.
-When enabled, watchdog messages and scraper output are appended to
-`<output_dir>/watchdog.log`. Since this runs hourly, a stopped scraper may take
-up to an hour to be restarted. The watchdog checks whether the scraper process
-exists; it does not detect a hung process that is still alive. This checker
-uses Linux `pgrep` and `flock`.
+Stop and start the application with the systemd commands above. On service stop,
+systemd sends SIGTERM and waits up to the configured timeout for the scraper to
+stop its workers and FFmpeg children. FFmpeg is started with terminal input
+disabled. The service stays running across the day; configured per-stream pause
+windows stop recording and URL capture without stopping the service.

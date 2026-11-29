@@ -53,13 +53,14 @@ scraper or handle production recordings.
   configured fallback through the existing FFmpeg launch and
   restart path, while indicating which source is active.
 
-#### [ ] Prevent multiple scraper copies running
+#### [ ] Prevent multiple scraper service instances
 
-**Implementation approach:** Acquire a process lock before checking FFmpeg or starting
-  workers, and release it in `main()` cleanup. Report a clear
-  error if another scraper owns the lock; avoid relying on a
-  PID file alone because stale files can remain after a
-  crash.
+**Implementation approach:** Ensure deployment allows only one scraper service
+  instance, even if different Linux accounts try to start it.
+  Prefer one fixed systemd service with its account set during
+  installation, or add a host-wide guard if multiple template
+  instances remain supported. Test that a second instance cannot
+  record at the same time.
 
 </details>
 
@@ -235,7 +236,7 @@ scraper or handle production recordings.
 </details>
 
 <details>
-<summary><strong>Medium</strong> (42 ideas)</summary>
+<summary><strong>Medium</strong> (43 ideas)</summary>
 
 <details>
 <summary>Reliability and recovery (5)</summary>
@@ -432,7 +433,7 @@ scraper or handle production recordings.
 </details>
 
 <details>
-<summary>Operations and observability (6)</summary>
+<summary>Operations and observability (7)</summary>
 
 #### [ ] Write logs in a format other tools can read
 
@@ -494,6 +495,10 @@ scraper or handle production recordings.
   optionally tests CDP reachability. It must not click play
   or launch FFmpeg unless a separate explicit test flag is
   used.
+
+#### [ ] Restart the service when the scraper hangs
+
+**Build it in steps:** Track whether stream workers are healthy. Check that FFmpeg is still running and recordings are being written, not just that Python is alive. Send systemd a heartbeat only while the service is healthy. If the heartbeat stops, systemd should restart the scraper. Test a stuck worker and confirm a healthy service is not restarted.
 
 </details>
 
